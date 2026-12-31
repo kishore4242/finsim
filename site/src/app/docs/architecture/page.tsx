@@ -86,8 +86,10 @@ export default function ArchitectureDocsPage() {
           snapshot/lifecycle metadata (<code className="font-mono">V10</code>), card authorizations
           (<code className="font-mono">V11</code>), transfer history indexes (
           <code className="font-mono">V12</code>), legacy table cleanup (
-          <code className="font-mono">V13</code>), and journal &amp; ATM commit invariants (
-          <code className="font-mono">V14</code>) via Flyway migrations. Running{" "}
+          <code className="font-mono">V13</code>), journal &amp; ATM commit invariants (
+          <code className="font-mono">V14</code>), durable capture settlement ownership (
+          <code className="font-mono">V15</code>), and interrupted simulation run tracking (
+          <code className="font-mono">V16</code>) via Flyway migrations. Running{" "}
           <code className="font-mono">docker compose up -d</code> boots PostgreSQL 17, the FinSim
           API, two Java sample banks (<code className="font-mono">bank-a</code> and{" "}
           <code className="font-mono">bank-b</code>), and the Java ATM participant (
@@ -99,7 +101,7 @@ export default function ArchitectureDocsPage() {
         <h2 className="type-heading">What a reset changes</h2>
         <p>Snapshot, restore and reset operate on platform state. Restore and reset open a new run and retain the previous journal. Scheduled callbacks belong to the current JVM boot. A snapshot from an earlier boot returns 422 SNAPSHOT_INCOMPATIBLE.</p>
         <p>Independent banks and ATMs keep their own balances and cassettes. The browser demo has separate in-memory state. Use the isolated Java scenario to compare identical starting fixtures.</p>
-        <p>Card holds reserve funds in the platform ledger. Capture uses ordinary participant payment legs. The platform exposes authorization endpoints while the Cockpit view is planned.</p>
+        <p>Card holds reserve funds in the platform ledger. Capture uses ordinary participant payment legs. The Cards view of the Cockpit takes a hold from authorization to capture, void or expiry.</p>
       </section>
     </DocsShell>
   );

@@ -103,6 +103,66 @@ const AVAILABLE_M2 = [
     refText: "#356 / #358 / #375 / #409–#411",
     extra: { label: "api-catalogue.md", href: `${REPO_BLOB}/docs/api-catalogue.md` },
   },
+  {
+    label: "Cockpit edge query-preserving redirects & missing-bundle 404s, WCAG 2.5.3 accessible names, CLI EXIT_INCOMPLETE=3, and Demo storage-denied fallback",
+    href: `${REPO_PULLS}/416`,
+    refText: "#349 / #368 / #374 / #382–#383 / #413–#417",
+    extra: { label: "roadmap.md", href: `${REPO_BLOB}/docs/roadmap.md` },
+  },
+  {
+    label: "Local payment load benchmark, V15 capture settlement ownership, Playwright Demo Mode smoke tests, topology/Traces/stage-validation fixes, and V16 durable pending activation",
+    href: `${REPO_PULLS}/473`,
+    refText: "#324–#325 / #359–#360 / #363 / #365 / #419 / #421 / #440–#444 / #449 / #453–#454 / #462 / #473",
+    extra: { label: "simulation-lifecycle.md", href: `${REPO_BLOB}/docs/architecture/simulation-lifecycle.md` },
+  },
+  {
+    label: "Exact 48-bit Java PRNG snapshot v2 restoration, deterministic fault precedence (V17), and fault-rule contention profiling",
+    href: `${REPO_PULLS}/492`,
+    refText: "#321–#322 / #327 / #488 / #492 / #505",
+    extra: { label: "fault-load.md", href: `${REPO_BLOB}/docs/architecture/fault-load.md` },
+  },
+  {
+    label: "Demo precision, causal UTC traces, reset isolation, rejected-leg recovery, replay safety, and scoped preset fault cleanup",
+    href: `${REPO_PULLS}/530`,
+    refText: "#302 / #304 / #307–#308 / #316 / #339 / #354 / #502–#504 / #509–#511 / #529–#530 / #535",
+    extra: { label: "known-limitations.md", href: `${REPO_BLOB}/docs/known-limitations.md` },
+  },
+  {
+    label: "Responsive topology, light/dark axe-core contrast, authoritative directory guards, Checking/Connected/Unreachable Live state, and runnable Quickstart CI",
+    href: `${REPO_PULLS}/541`,
+    refText: "#309 / #312 / #351 / #366 / #369–#370 / #373 / #518 / #520–#521 / #528 / #531 / #533 / #536 / #538 / #541",
+    extra: { label: "Quickstart guide", href: "/quickstart" },
+  },
+  {
+    label: "Scoped ledger posting locks, batched registry reads, populated PostgreSQL V8/V12 upgrades, source-only Docker builds, 100-round opening-journal benchmarks, and OpenAPI/Spring/TypeScript contract alignment",
+    href: `${REPO_PULLS}/534`,
+    refText: "#323 / #350 / #361–#362 / #376–#377 / #379 / #512–#515 / #519 / #534 / #539",
+    extra: { label: "lifecycle-load.md", href: `${REPO_BLOB}/docs/architecture/lifecycle-load.md` },
+  },
+  {
+    label: "Production-path site-to-Cockpit CI, homepage keyboard tabs and outcome-aware Cockpit accessibility, network-aware transfer deep links, and transfer history page-boundary detection",
+    href: `${REPO_PULLS}/544`,
+    refText: "#320 / #352 / #364 / #542 / #544–#545 / #547",
+    extra: { label: "api-catalogue.md", href: `${REPO_BLOB}/docs/api-catalogue.md` },
+  },
+  {
+    label: "Participant-confirmed UNKNOWN evidence and cross-view Resolve safety, Demo session-scoped links and trace cache isolation, required non-blank networkId validation, and ADR 0009 Phase 1 contract alignment",
+    href: `${REPO_PULLS}/546`,
+    refText: "#315 / #546 / #548 / #550–#552",
+    extra: { label: "UNKNOWN guide", href: "/docs/unknown-reconciliation" },
+  },
+  {
+    label: "Fault count compensation on unsaved operations, Cockpit NetworkView administration controls, large-directory incremental bank rendering and search, and batched stage/trace persistence",
+    href: `${REPO_PULLS}/559`,
+    refText: "#212 / #326 / #371 / #556–#559",
+    extra: { label: "large-directories.md", href: `${REPO_BLOB}/docs/architecture/large-directories.md` },
+  },
+  {
+    label: "Guided lost-reply lesson, V19 restored journal sealing, Cockpit Cards view (ADR 0004), V20 hold/debit admission protection, and benchmark baseline restoration",
+    href: `${REPO_PULLS}/572`,
+    refText: "#213 / #314 / #561 / #564 / #568 / #570–#573",
+    extra: { label: "authorizations.md", href: `${REPO_BLOB}/docs/architecture/authorizations.md` },
+  },
 ];
 
 const INTERFACES = [
@@ -113,10 +173,10 @@ const INTERFACES = [
   ["Snapshots and restore", "Reset only", "Guarded", "—", "Planned", 210],
   ["Journal inspection", "—", "Planned", "—", "Planned", 172],
   ["Participant balances", "Yes", "Planned", "—", "Demo only", 211],
-  ["Card holds and capture", "—", "Yes", "—", "Planned", 213],
+  ["Card holds and capture", "Yes", "Yes", "—", "Cards tab", `${REPO_BLOB}/docs/architecture/authorizations.md#follow-a-hold-in-the-cockpit`],
   ["ATM withdrawals", "—", "Yes", "—", "Planned", 179],
-  ["Network administration", "Partial", "Guarded", "Local", "Partial", 212],
-  ["Transfer history", "Yes", "Yes", "By ID", "Traces tab", "/roadmap"],
+  ["Network administration", "Yes", "Guarded", "Local", "Network tab", "/quickstart#demo"],
+  ["Transfer history", "Yes", "Yes", "Local", "Traces tab", `${REPO_BLOB}/docs/quickstart.md#listing-transfer-history`],
 ] as const;
 
 const ACCEPTED_DESIGNS = [
@@ -126,16 +186,19 @@ const ACCEPTED_DESIGNS = [
     refText: "#172",
     extra: { label: "ADR 0006 accepted (#260)", href: `${REPO_BLOB}/docs/adr/0006-ledger-read-api.md` },
   },
+  {
+    label: "Optional ACCOUNT_INQUIRY participant capability and balance inquiry API",
+    href: `${REPO_ISSUES}/171`,
+    refText: "#171",
+    extra: { label: "ADR 0009 accepted (#341)", href: `${REPO_BLOB}/docs/adr/0009-optional-account-inquiry-capability.md` },
+  },
 ];
 
 const PLANNED_M2 = [
   { label: "Cockpit scenario import and replay comparison", href: `${REPO_ISSUES}/201`, refText: "#201" },
   { label: "Cockpit header snapshot & reset controls (clock widget landed in #264; unblocked by #32)", href: `${REPO_ISSUES}/210`, refText: "#210" },
-  { label: "Optional ACCOUNT_INQUIRY participant capability", href: `${REPO_ISSUES}/171`, refText: "#171" },
   { label: "Interactive Cockpit ATM cassette & partial-dispense simulator (Live API unblocked by #251)", href: `${REPO_ISSUES}/179`, refText: "#179" },
-  { label: "Interactive Cockpit ledger & balance inspector (unblocked on core ledger #258)", href: `${REPO_ISSUES}/211`, refText: "#211" },
-  { label: "Cockpit NetworkView controls for network creation, status, and member removal (unblocked by #271)", href: `${REPO_ISSUES}/212`, refText: "#212" },
-  { label: "Interactive Card Authorization, Partial Capture, Void & Expiry visualizer in Cockpit (unblocked by #296)", href: `${REPO_ISSUES}/213`, refText: "#213" },
+  { label: "Interactive Cockpit ledger & balance inspector (core ledger shipped in #258; Live view depends on #171 and #172)", href: `${REPO_ISSUES}/211`, refText: "#211" },
   { label: "Hosted-demo transfer rate limits and prod DB cleanup (#177 follow-up)", href: `${REPO_ISSUES}/281`, refText: "#281" },
 ];
 
@@ -154,7 +217,7 @@ export default function RoadmapPage() {
               href={`${REPO_BLOB}/docs/roadmap.md`}
               target="_blank"
               rel="noopener noreferrer"
-              className="font-mono text-[var(--accent)] hover:underline"
+              className="font-mono text-[var(--accent)] underline"
             >
               docs/roadmap.md
             </a>
@@ -178,7 +241,7 @@ export default function RoadmapPage() {
                   <tr key={name} className="border-t border-[var(--border)]">
                     <th scope="row" className="py-3 pr-4 font-medium">{name}</th>
                     {[demo, api, cli, ui].map((value, i) => <td key={i} className="py-3 pr-4">{value}</td>)}
-                    <td><a className="underline text-[var(--accent)]" aria-label={`${name} details`}
+                    <td><a className="underline text-[var(--accent)]" aria-label={`${typeof target === "number" ? `#${target}` : "Guide"}: ${name} details`}
                       href={typeof target === "number" ? `${REPO_ISSUES}/${target}` : target}>
                       {typeof target === "number" ? `#${target}` : "Guide"}
                     </a></td>
@@ -187,7 +250,8 @@ export default function RoadmapPage() {
               </table>
             </div>
             <p>Restoring a snapshot requires the original JVM boot. External banks keep their own balances.
-              The CLI cannot supply an admin token yet. See the{" "}
+              The CLI supports <code className="font-mono text-[var(--ink)]">--admin-token</code> and{" "}
+              <code className="font-mono text-[var(--ink)]">FINSIM_ADMIN_TOKEN</code> (#388). See the{" "}
               <a href={`${REPO_BLOB}/docs/known-limitations.md`} className="underline">known limitations</a>.</p>
             <p>Milestone 1 is complete. Milestone 2 is active. Milestone 3 remains planned.</p>
           </section>
@@ -304,9 +368,18 @@ export default function RoadmapPage() {
                 href={`${REPO_ISSUES}/300`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="font-mono text-[var(--accent)] hover:underline"
+                className="font-mono text-[var(--accent)] underline"
               >
                 Milestone 2 Master Tracker #300
+              </a>{" "}
+              (<strong>27/38 — 71.1%</strong> complete). Proposed evolution into a universal financial sandbox is under public consultation in{" "}
+              <a
+                href={`${REPO_ISSUES}/450`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-mono text-[var(--accent)] underline"
+              >
+                #450
               </a>
               . Future exploration includes disputes and chargebacks, clearing and netting, ISO
               20022 adapters, and FX conversion as documented in{" "}
@@ -314,7 +387,7 @@ export default function RoadmapPage() {
                 href={`${REPO_BLOB}/docs/roadmap.md`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="font-mono text-[var(--accent)] hover:underline"
+                className="font-mono text-[var(--accent)] underline"
               >
                 docs/roadmap.md
               </a>

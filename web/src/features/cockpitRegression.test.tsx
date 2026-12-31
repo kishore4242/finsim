@@ -9,6 +9,7 @@ import { NetworkView } from "@/features/network/NetworkView";
 import { TraceWaterfall } from "@/features/traces/TraceWaterfall";
 import { TracesView } from "@/features/traces/TracesView";
 import { findTimeoutFaultForTarget, summarizeFaultTypes } from "@/features/workbench/topologyPresentation";
+import { loadedTrace } from "@/test/loadedTrace";
 
 const { api, showToast } = vi.hoisted(() => ({
   api: {
@@ -19,6 +20,7 @@ const { api, showToast } = vi.hoisted(() => ({
     listNetworks: vi.fn(),
     getNetworkDirectory: vi.fn(),
     registerInstitution: vi.fn(),
+    addNetworkMember: vi.fn(),
     resolveTransfer: vi.fn(),
     getTrace: vi.fn(),
     listTransfers: vi.fn(),
@@ -57,8 +59,13 @@ const duplicateFault: FaultRuleDto = {
   type: "DUPLICATE_DELIVERY",
 };
 
+const noEvents = loadedTrace({ transactionId: "tx-1", events: [] });
+
 const transfer: TransferResponse = {
   transactionId: "tx-cockpit-regression",
+  networkId: "sandbox",
+  createdAt: "2026-01-01T00:00:00Z",
+  updatedAt: "2026-01-01T00:00:00Z",
   state: "UNKNOWN",
   currentStage: "CREDIT_LEG",
   reasonCode: null,
@@ -116,7 +123,7 @@ describe("Cockpit fault, trace, and network regressions", () => {
     renderWithProviders(<FaultsView mode="live" />);
     fireEvent.click(await screen.findByRole("button", { name: /Clear All/ }));
     expect((await screen.findByRole("alert")).textContent).toContain("clear failed");
-    expect(showToast).toHaveBeenCalledWith("clear failed", "error");
+    expect(showToast).toHaveBeenCalledWith("clear failed", "error", { announced: false });
   });
 
   it("updates the institution URL default when mode changes", async () => {
@@ -140,8 +147,24 @@ describe("Cockpit fault, trace, and network regressions", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("keeps a registered institution in the picker when the auto-join fails", async () => {
+    const created = { id: "bank-c", name: "Bank C" };
+    api.listInstitutions.mockResolvedValueOnce([]);
+    api.listInstitutions.mockResolvedValue([created]);
+    api.registerInstitution.mockResolvedValueOnce(created);
+    api.addNetworkMember.mockRejectedValueOnce(new Error("join conflict"));
+    const view = renderWithProviders(<NetworkView mode="live" networkId="sandbox" />);
+    await screen.findByText("Base URL");
+    fireEvent.click(screen.getByRole("button", { name: "Register Institution" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("join conflict");
+    await waitFor(() => {
+      const picker = view.container.querySelector("#existing-member-id");
+      expect(picker?.textContent ?? "").toContain("bank-c (Bank C)");
+    });
+  });
+
   it("disables cURL copy in Demo Mode and reports Live Mode clipboard failures", async () => {
-    const demo = renderWithProviders(<TraceWaterfall mode="demo" transfer={transfer} />);
+    const demo = renderWithProviders(<TraceWaterfall mode="demo" transfer={transfer} traceQuery={noEvents} />);
     expect((screen.getByRole("button", { name: "Copy cURL" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole("note").textContent).toContain("Live Mode only");
     demo.unmount();
@@ -150,7 +173,7 @@ describe("Cockpit fault, trace, and network regressions", () => {
       configurable: true,
       value: { writeText: vi.fn().mockRejectedValue(new Error("blocked")) },
     });
-    renderWithProviders(<TraceWaterfall mode="live" transfer={transfer} />);
+    renderWithProviders(<TraceWaterfall mode="live" transfer={transfer} traceQuery={noEvents} />);
     fireEvent.click(screen.getByRole("button", { name: "Copy cURL" }));
     await waitFor(() =>
       expect(showToast).toHaveBeenCalledWith(
@@ -166,7 +189,7 @@ describe("Cockpit fault, trace, and network regressions", () => {
       configurable: true,
       value: { writeText },
     });
-    renderWithProviders(<TraceWaterfall mode="live" transfer={transfer} />);
+    renderWithProviders(<TraceWaterfall mode="live" transfer={transfer} traceQuery={noEvents} />);
     expect((screen.getByRole("button", { name: "Copy cURL" }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Copy cURL" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(

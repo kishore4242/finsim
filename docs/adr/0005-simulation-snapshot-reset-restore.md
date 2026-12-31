@@ -114,13 +114,13 @@ Snapshots persist metadata and serializable participant state in a `simulation_s
 
 - Snapshot ID, name, description and creation metadata, and the source `simulationRunId`.
 - Participant IDs and state versions.
-- Per-rule PRNG state (`Map<faultId, { seed, drawIndex }>`) matching `FaultEvaluator`'s per-fault-ID `DeterministicRandom` map, plus any scenario-level or ATM-simulator PRNG `{ seed, drawIndex }` entries.
+- Per-rule PRNG state keyed by fault ID, plus any participating scenario-level or ATM-simulator PRNG state.
 - Fault rules and their remaining `times` counters (`remainingCount`).
 - Ledger watermark and per-account **settled and reserved** balances.
 - Virtual clock state and the application `bootId`.
 - A content checksum.
 
-Because `DeterministicRandom` currently wraps `java.util.Random` without exposing an internal draw counter or seed state, implementation will add draw-index tracking to `DeterministicRandom` and verify exact sequence reproduction from `(seed, drawIndex)`.
+**D5 clarification for review ([#321](https://github.com/mhnuk2007/finsim/issues/321)).** The original seed and draw count identify a position only for the evaluator's historical double-only stream. Bounded integer calls can consume a variable number of generator steps. Capture the exact Java cursor in version 2 of the evaluator state and [persisted payload](../database.md#simulation_snapshots). Accept untagged seed/count pairs only under schema 1 and interpret each draw as a double. Reject ambiguous shapes or unsupported versions before mutating live state. This preserves the existing seed sequences and boot boundary.
 
 **Virtual clock limitation.** Scheduled callbacks are in-memory `Runnable` instances and cannot be serialized safely. Clock snapshots are therefore restorable only within the same application boot. Restoring a snapshot from a previous boot fails with `SNAPSHOT_INCOMPATIBLE`. FinSim must not silently restore a partial clock. The limitation must be stated in the API documentation, user documentation and Cockpit wherever snapshots are created or restored. Rehydratable, data-described scheduled events may be proposed in a future ADR.
 
@@ -139,6 +139,8 @@ Reset restores a configured baseline fixture, defined with the existing `finsim/
 
 Restore creates a new run and never rewinds or deletes the source run. `durationMs` is measured and diagnostic, not a guarantee. The status endpoint distinguishes a healthy active run from `FAILED_RESTORE` and exposes `controlEnabled`.
 
+**Run of a transfer ([#565](https://github.com/mhnuk2007/finsim/issues/565)).** `Transfer` and `TransferSummary` responses name the run a transfer was created in, in the optional, read-only field `simulationRunId`. A client compares it with `activeRunId` to tell a payment of the active run from history. The comparison is a check before a request and no guard inside it: another client can start a run between the two. A client must therefore not replay a request on the strength of it. That needs the server to accept a request only for an expected run.
+
 All mutating endpoints use the guard from ADR 0003, `finsim.simulation.control-enabled` (`false` by default in `application-prod.yml`), returning `403 SIMULATION_CONTROL_DISABLED` when disabled.
 
 | Error code | HTTP | Meaning |
@@ -149,8 +151,9 @@ All mutating endpoints use the guard from ADR 0003, `finsim.simulation.control-e
 | `SNAPSHOT_INCOMPATIBLE` | `422` | Snapshot cannot be restored in this environment (for example a different boot) |
 | `SNAPSHOT_INTEGRITY_FAILED` | `422` | Checksum or integrity validation failed |
 | `SIMULATION_RESTORE_FAILED` | `500` | Failure after the execution phase began |
+| `INTERNAL_ERROR` | `500` | Unexpected failure before the commit. The active run is unchanged and no reset is needed |
 
-**Contract changes.** `contract/finsim-v1.openapi.yaml` gains the four endpoints above, the five new error codes and their `Error.code` examples. `ApiErrorCode`, the HTTP exception mappings, OpenAPI and `ErrorCodeContractTest` must stay aligned. The participant `/finsim/v1/*` contract is unchanged. Update `docs/api-catalogue.md` if `#174` has merged (otherwise include these routes in `#174`).
+**Contract changes.** `contract/finsim-v1.openapi.yaml` gains the four endpoints above, the new error codes and their `Error.code` examples. `ApiErrorCode`, the HTTP exception mappings, OpenAPI and `ErrorCodeContractTest` must stay aligned. The participant `/finsim/v1/*` contract is unchanged. Update `docs/api-catalogue.md` if `#174` has merged (otherwise include these routes in `#174`).
 
 ### D8. External participant banks
 
@@ -189,7 +192,7 @@ Two earlier questions are decided above: lifecycle status is persisted for diagn
 
 ## Verification
 
-- **Unit tests:** Snapshot capture includes every participant. Participant versions are checked. A preparation failure aborts without changing live state. In-memory commits happen only after the database commit. Abort is exercised. Old-run responses cannot mutate the active run. Lock order is respected. A mismatched `bootId` is rejected. Per-rule PRNG sequences reproduce from `(seed, drawIndex)`. Fault counters restore correctly.
+- **Unit tests:** Snapshot capture includes every participant. Participant versions are checked. A preparation failure aborts without changing live state. In-memory commits happen only after the database commit. Abort is exercised. Old-run responses cannot mutate the active run. Lock order is respected. A mismatched `bootId` is rejected. Per-rule PRNG sequences reproduce after mixed calls and repeated snapshots. Legacy seed/count fixtures reproduce double-only streams. Fault counters restore correctly.
 - **Failure injection:** Failure at validation, at preparation, in the database transaction (the new run and pointer roll back), and after the database commit (`FAILED_RESTORE`, mutations rejected, recovery by reset). Startup with a stale active run, with an interrupted restore, and with baseline initialization failing.
 - **Integration (PostgreSQL via Testcontainers):** Run-scoped uniqueness, append-only history across reset and restore, balanced opening entries per currency, pointer update atomic with run creation, current-state queries scoped to the active run, historical records reachable by run ID, serialized concurrent lifecycle operations, advisory locking, the `control-enabled` guard and error mappings, and OpenAPI plus `ErrorCodeContractTest` consistency.
 - **Scenario and property tests:** At least 50 randomized scenarios in one Testcontainers lifecycle with no state leakage. Equivalent seeds and restored states give equal results. Balance invariants hold for every run. Restore never modifies historical ledger rows. Repeated reset and restore produce no identifier collisions.

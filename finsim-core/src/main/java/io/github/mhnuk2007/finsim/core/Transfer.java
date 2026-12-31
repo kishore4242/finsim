@@ -32,6 +32,7 @@ public class Transfer {
   private final Provenance provenance;
   private final Instant createdAt;
   private boolean settlesAuthorizationHold;
+  private volatile String simulationRunId;
 
   private TransferState state;
   private String currentStage;
@@ -236,10 +237,11 @@ public class Transfer {
   /** Accepts this transfer for network processing. Transitions {@code CREATED -> ACCEPTED}. */
   public synchronized void accept(String stage, Instant at) {
     Objects.requireNonNull(at, "timestamp must not be null");
+    StageEntry entry = StageEntry.of(stage, StageOutcome.PASSED, at);
     transitionTo(TransferState.ACCEPTED);
     this.currentStage = stage;
     this.updatedAt = at;
-    this.stageHistory.add(StageEntry.of(stage, StageOutcome.PASSED, at));
+    this.stageHistory.add(entry);
   }
 
   /**
@@ -247,20 +249,22 @@ public class Transfer {
    */
   public synchronized void startProcessing(String stage, Instant at) {
     Objects.requireNonNull(at, "timestamp must not be null");
+    StageEntry entry = StageEntry.of(stage, StageOutcome.PASSED, at);
     transitionTo(TransferState.IN_PROGRESS);
     this.currentStage = stage;
     this.updatedAt = at;
-    this.stageHistory.add(StageEntry.of(stage, StageOutcome.PASSED, at));
+    this.stageHistory.add(entry);
   }
 
   /** Completes the transfer. Transitions to terminal state {@code COMPLETED}. */
   public synchronized void complete(String stage, Instant at) {
     Objects.requireNonNull(at, "timestamp must not be null");
+    StageEntry entry = StageEntry.of(stage, StageOutcome.PASSED, at);
     transitionTo(TransferState.COMPLETED);
     this.currentStage = stage;
     this.pendingAction = PendingAction.NONE;
     this.updatedAt = at;
-    this.stageHistory.add(StageEntry.of(stage, StageOutcome.PASSED, at));
+    this.stageHistory.add(entry);
   }
 
   /**
@@ -287,14 +291,15 @@ public class Transfer {
               .formatted(reasonCode));
     }
 
+    StageEntry entry =
+        StageEntry.of(stage, StageOutcome.FAILED, at, details != null ? details : reasonCode);
     transitionTo(TransferState.REJECTED);
     this.currentStage = stage;
     this.reasonCode = reasonCode;
     this.emittedBy = emittedBy;
     this.pendingAction = PendingAction.NONE;
     this.updatedAt = at;
-    this.stageHistory.add(
-        StageEntry.of(stage, StageOutcome.FAILED, at, details != null ? details : reasonCode));
+    this.stageHistory.add(entry);
   }
 
   public synchronized void reject(String stage, String reasonCode, Emitter emittedBy, Instant at) {
@@ -321,12 +326,13 @@ public class Transfer {
       String details,
       Instant at) {
     Objects.requireNonNull(at, "timestamp must not be null");
+    StageEntry entry = StageEntry.of(stage, StageOutcome.UNKNOWN, at, details);
     transitionTo(TransferState.UNKNOWN);
     this.currentStage = stage;
     this.pendingAction = pendingAction != null ? pendingAction : PendingAction.NONE;
     this.needsManualReview = needsManualReview;
     this.updatedAt = at;
-    this.stageHistory.add(StageEntry.of(stage, StageOutcome.UNKNOWN, at, details));
+    this.stageHistory.add(entry);
   }
 
   public synchronized void markUnknown(
@@ -390,6 +396,15 @@ public class Transfer {
 
   public String getNetworkId() {
     return networkId;
+  }
+
+  /** Returns the simulation run this transfer is stored in, or {@code null} before it is stored. */
+  public String getSimulationRunId() {
+    return simulationRunId;
+  }
+
+  public void recordSimulationRunId(String simulationRunId) {
+    this.simulationRunId = simulationRunId;
   }
 
   public String getIdempotencyKey() {

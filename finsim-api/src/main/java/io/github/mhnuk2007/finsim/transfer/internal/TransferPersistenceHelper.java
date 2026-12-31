@@ -68,9 +68,10 @@ public class TransferPersistenceHelper {
     } else {
       entity = TransferEntity.from(SimulationRunContext.resolveRunId(runContext), transfer);
     }
+    transfer.recordSimulationRunId(entity.getSimulationRunId());
 
     if (transfer.settlesAuthorizationHold()) {
-      // Capture and its reversal can persist several transitions inside one settlement transaction.
+      // Flush each piece of capture evidence before the authorization owner checks its version.
       transferRepository.saveAndFlush(entity);
     } else {
       transferRepository.save(entity);
@@ -79,8 +80,9 @@ public class TransferPersistenceHelper {
       transfer.incrementVersion();
     }
 
-    // Save any newly appended stages
-    long existingCount = stageRepository.findByTransferIdOrderByIdAsc(transfer.getId()).size();
+    // Save any newly appended stages. A count is enough: stages are only appended, and each append
+    // changes the transfer, so the version keeps a second writer from appending after the same one.
+    long existingCount = stageRepository.countByTransferId(transfer.getId());
     if (transfer.getStageHistory().size() > existingCount) {
       for (int i = (int) existingCount; i < transfer.getStageHistory().size(); i++) {
         StageEntry entry = transfer.getStageHistory().get(i);

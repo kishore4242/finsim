@@ -35,7 +35,7 @@ Internet ─────────► │  [ Ports 80 & 443: Caddy Reverse Pro
 - **Automated TLS:** Caddy terminates TLS and negotiates certificates automatically via Let's Encrypt / ZeroSSL with zero manual renewal needed (`ACME_EMAIL` in `.env` sets the global Caddy `email` directive automatically).
 
 > [!WARNING]
-> **Public exposure boundary:** Per [SECURITY.md](../SECURITY.md), FinSim has no user accounts or RBAC. The `prod` guards close registry mutations (`FINSIM_PLATFORM_ADMIN_ENABLED=false`), fault-rule mutations (`FINSIM_PLATFORM_FAULT_INJECTION_ENABLED=false`), and virtual-clock / snapshot / reset mutations (`FINSIM_SIMULATION_CONTROL_ENABLED=false`) to anonymous visitors, while synthetic transfer routes (`POST /api/v1/networks/{networkId}/transfers`, `POST /api/v1/transfers/{transactionId}/resolve`, and the ATM withdrawal routes) remain open so the hosted Cockpit stays usable, and each call writes to the shared Postgres database. Hosted-demo transfer limits are tracked as a [#177](https://github.com/mhnuk2007/finsim/issues/177) follow-up. Until then, treat a public instance as a disposable shared sandbox, or firewall/IP-allowlist ports 80/443 to trusted operators.
+> **Public exposure boundary:** Per [SECURITY.md](../SECURITY.md), FinSim has no user accounts or RBAC. The `prod` guards close registry mutations (`FINSIM_PLATFORM_ADMIN_ENABLED=false`), fault-rule mutations (`FINSIM_PLATFORM_FAULT_INJECTION_ENABLED=false`), and virtual-clock / snapshot / reset mutations (`FINSIM_SIMULATION_CONTROL_ENABLED=false`) to anonymous visitors, while synthetic transfer routes (`POST /api/v1/networks/{networkId}/transfers`, `POST /api/v1/transfers/{transactionId}/resolve`, and the ATM withdrawal routes) remain open so the hosted Cockpit stays usable, and each call writes to the shared Postgres database. Hosted-demo transfer rate limits and retention are tracked in [#281](https://github.com/mhnuk2007/finsim/issues/281). Until then, treat a public instance as a disposable shared sandbox, or firewall/IP-allowlist ports 80/443 to trusted operators.
 >
 > If you set `FINSIM_PLATFORM_FAULT_INJECTION_ENABLED=true` to keep the Cockpit fault controls interactive, any visitor can inject, clear, or delete `DELAY`, `TIMEOUT`, or `DUPLICATE_DELIVERY` faults against `bank-a`, `bank-b`, and `atm-01`. Only do this on an instance where that is acceptable.
 
@@ -177,7 +177,7 @@ docker compose version
 > sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
 > echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 > ```
-> To avoid slow in-Docker Gradle compilation on 1 GB RAM VMs, you can build sequentially (`docker compose -f docker-compose.prod.yml build --parallel 1`) or pre-build `./gradlew :finsim-api:bootJar --no-daemon -x test` locally and copy the jar into `finsim-api/build/libs/` (`finsim-api/Dockerfile` automatically reuses a pre-built executable jar when present).
+> To avoid OOM kills or heavy swap thrashing during in-Docker builds on 1 GB RAM VMs (both Gradle builds for Java services and `next build` for `finsim-site`), build sequentially with `docker compose -f docker-compose.prod.yml build --parallel 1`, or rebuild one service at a time (`docker compose -f docker-compose.prod.yml up -d --no-deps --build <service>`). The Java images are always compiled from the checked-out sources. There is no mode for a pre-built JAR: the build ignores everything under `build/` on the host.
 
 > **Note on static frontend builds:** Both `site/` (`@fontsource-variable/*` via `next/font/local`) and `web/` (`@fontsource/*`) bundle fonts locally during `npm ci`, so Docker builds compile cleanly offline with zero runtime or build-time dependency on external Google Fonts servers.
 
@@ -294,7 +294,50 @@ Verify the deployment from your local machine:
   git pull origin main
   docker compose -f docker-compose.prod.yml up -d --build
   ```
-- **Backing up PostgreSQL data:**
-  ```bash
-  docker compose -f docker-compose.prod.yml exec postgres pg_dump -U finsim finsim > finsim_backup_$(date +%F).sql
-  ```
+
+### Backing up PostgreSQL and restoring on another host
+
+The `pgdata` volume lives on this VM only. A backup counts once it is on another host.
+
+| | Proposed for this deployment |
+|---|---|
+| Owner | Whoever operates the deployment |
+| Frequency | Daily, and before each update |
+| Most data that can be lost | 24 hours |
+| Time to recover on a new host | 1 hour |
+
+1. **Back up**, while the stack runs, into a directory that does not exist yet:
+   ```bash
+   scripts/restore-drill.sh backup ~/finsim-backup-$(date +%F)
+   ```
+   The directory holds the dump, the revision it was made with, checksums, and an inventory: the rows and a content sum of every table, and the journal totals of every run. The dump and the inventory describe the same moment, even while payments go on.
+2. **Copy the directory off the VM**, from the host that keeps it:
+   ```bash
+   scp -r ubuntu@<YOUR_PUBLIC_IP>:finsim-backup-<DATE> .
+   ```
+   Keep the values of `.env` elsewhere too: the backup does not contain them.
+3. **Restore on a clean host.** Follow sections 2 to 5 and steps 1 to 3 of section 6, with a new `POSTGRES_PASSWORD` if you like. Check out the revision in `revision.txt`, then run this in place of step 4:
+   ```bash
+   scripts/restore-drill.sh restore ~/finsim-backup-<DATE>
+   ```
+   It refuses a damaged backup and a database that has tables already. It restores the dump, compares the database with the inventory, checks that every journal entry balances, starts the stack, and prints how long that took and how old the backup was. Point the domain at the new host only after this.
+4. **Keep the old host stopped.** Two deployments must not go on from one database.
+
+### State after a restore
+
+The API begins a new run, as after any restart. The database brings history back, not the state in memory:
+
+| State | After the restore |
+|---|---|
+| Transfers, traces and journals of earlier runs | Kept, and readable as before |
+| Institutions, networks and memberships | Kept |
+| Account balances | The new run opens with the configured baseline |
+| Fault rules | Cleared. Add the ones you need again |
+| Snapshots | Refused with `422 SNAPSHOT_INCOMPATIBLE`, since they belong to the old boot. Take new ones |
+| Virtual clock and scheduled callbacks | The clock starts at its baseline with nothing scheduled |
+| Open authorizations | The new run cannot access old holds (`404`). Reconcile the original authorization and participant records before considering a new authorization |
+| Idempotency keys | Valid in their own run only: an old key sends a **new** payment. Do not replay requests from before the restore |
+| Transfers that were `UNKNOWN` | Do not resolve them against banks that lost their memory. A bank that no longer knows the debit makes the transfer `REJECTED`, although the money had moved. Read the trace instead |
+| Sample banks and ATM | Start with their fixtures. A bank of your own keeps what it stores itself |
+
+Review the [restore drill results](restore-drill.md) and [recovery checks](restore-drill.md#before-resuming-payments) before resuming payments. [#563](https://github.com/mhnuk2007/finsim/issues/563) tracks the remaining continuity checks.

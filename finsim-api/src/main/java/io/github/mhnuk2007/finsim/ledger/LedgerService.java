@@ -16,11 +16,21 @@ import io.github.mhnuk2007.finsim.ledger.LedgerDtos.LedgerAuditReport;
 import io.github.mhnuk2007.finsim.ledger.LedgerDtos.OpeningBalanceAllocation;
 import io.github.mhnuk2007.finsim.ledger.LedgerDtos.PostJournalCommand;
 import io.github.mhnuk2007.finsim.ledger.LedgerDtos.PostingLine;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.AccountBalanceRow;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.TransactionView;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.AccountEntryQuery;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.AccountEntries;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.AccountEntryView;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.BalanceQuery;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.AccountEntryViewResponse;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.BalanceItem;
+import io.github.mhnuk2007.finsim.ledger.LedgerDtos.PageResult;
 import io.github.mhnuk2007.finsim.ledger.LedgerExceptions.AccountNotFoundException;
 import io.github.mhnuk2007.finsim.ledger.LedgerExceptions.DuplicateJournalIdempotencyException;
 import io.github.mhnuk2007.finsim.ledger.LedgerExceptions.InsufficientAvailableBalanceException;
 import io.github.mhnuk2007.finsim.ledger.LedgerExceptions.InsufficientReservedBalanceException;
 import io.github.mhnuk2007.finsim.ledger.LedgerExceptions.JournalEntryNotFoundException;
+import io.github.mhnuk2007.finsim.ledger.LedgerExceptions.TransactionNotFoundException;
 import io.github.mhnuk2007.finsim.ledger.internal.AccountEntity;
 import io.github.mhnuk2007.finsim.ledger.internal.AccountRepository;
 import io.github.mhnuk2007.finsim.ledger.internal.JournalEntryEntity;
@@ -30,6 +40,7 @@ import io.github.mhnuk2007.finsim.ledger.internal.JournalPostingRepository;
 import io.github.mhnuk2007.finsim.ledger.internal.JournalPostingRepository.AccountPostingAggregate;
 import io.github.mhnuk2007.finsim.sim.VirtualClock;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.PreparedStatement;
 import java.sql.Timestamp;
 import java.time.Clock;
@@ -527,7 +538,7 @@ public class LedgerService {
       String simulationRunId, String transactionId) {
     String runId = normalizeRunId(simulationRunId);
     List<JournalEntryEntity> entries =
-        journalEntryRepository.findBySimulationRunIdAndTransactionIdOrderByCreatedAtAsc(
+        journalEntryRepository.findBySimulationRunIdAndTransactionIdOrderByCreatedAtAscIdAsc(
             runId, transactionId);
     if (entries.isEmpty()) {
       return List.of();
@@ -850,4 +861,140 @@ public class LedgerService {
   private static String normalizeRunId(String runId) {
     return runId != null && !runId.isBlank() ? runId : LedgerInvariants.DEFAULT_SIMULATION_RUN_ID;
   }
+
+  /***
+   * Get the Balance summary based on the input balance query
+   * @param q as BalanceQuery
+   * @return PageResult<BalanceItem>
+   */
+  @Transactional(readOnly = true)
+  public PageResult<BalanceItem> queryBalances(BalanceQuery q) {
+    if((q.institutionId() != null && (q.institutionId().isBlank() || q.institutionId().length() > 64)) || (q.accountReference() != null && (q.accountReference().isBlank() || q.accountReference().length() > 64))){
+      throw new IllegalArgumentException("Institution id and Account Reference must be lesser than 64 char");
+    }
+    if(q.simulationRunId() != null && (q.simulationRunId().isBlank() || q.simulationRunId().length() > 64)){
+      throw new IllegalArgumentException("Simulation Run Id allow maximum of 64 chars");
+    }
+    if(q.currency() != null && !q.currency().matches("^[A-Z]{3}$")){
+      throw new IllegalArgumentException("Invalid currency input");
+    }
+    if(q.limit() < 1 || q.limit() > 100 || q.offset() < 0){
+      throw new IllegalArgumentException("Limit and offset should follow the input rules");
+    }
+    String runId = normalizeRunId(q.simulationRunId());
+
+    List<AccountBalanceRow> result =
+      accountRepository.findBalances(
+        runId,
+        q.institutionId(),
+        q.accountReference(),
+        q.currency(),
+        q.limit(),
+        q.offset());
+    long count = accountRepository.countBalances(runId,q.institutionId(), q.accountReference(), q.currency());
+    return new PageResult<>(
+      result.stream().map(LedgerService::toBalanceSummary).toList(),
+      count);
+  }
+
+  private static String amount(BigDecimal value) {
+    return value.setScale(8, RoundingMode.UNNECESSARY).toPlainString();
+  }
+
+  private static BalanceItem toBalanceSummary(AccountBalanceRow r) {
+    BigDecimal settled = LedgerInvariants.normalize(r.settledBalance());
+    BigDecimal reserved = LedgerInvariants.normalize(r.reservedBalance());
+    return new BalanceItem(
+      r.institutionId(),
+      r.accountReference(),
+      r.currency(),
+      r.provenance(),
+      amount(settled),
+      amount(reserved),
+      amount(LedgerInvariants.normalize(settled.subtract(reserved))));
+  }
+
+  /***
+   * Get All the Transaction related to given simulation id and Transaction id
+   * @param1 simulationRunId
+   * @param2 transactionId
+   * @return TransactionView
+   */
+  @Transactional(readOnly = true)
+  public TransactionView getTransaction(String simulationRunId, String transactionId) {
+    if(simulationRunId != null || simulationRunId.isBlank() || simulationRunId.length() > 64){
+      throw new IllegalArgumentException("Simulation Run Id allow maximum of 64 chars");
+    }
+    if(transactionId != null || transactionId.isBlank() || transactionId.length() > 64){
+      throw new IllegalArgumentException("transaction Id allow maximum of 64 chars");
+    }
+
+      String runId = normalizeRunId(simulationRunId);
+    List<JournalEntryView> entries = listEntriesForTransaction(runId, transactionId);
+    if (entries.isEmpty()) {
+      throw new TransactionNotFoundException(runId, transactionId);
+    }
+    return new TransactionView(runId, transactionId, entries);
+  }
+
+  /***
+   * Find Account Entries from db in AccountEntries schema
+   * @param q as AccountEntryQuery
+   * @return AccountEntries
+   */
+  @Transactional(readOnly = true)
+  public AccountEntries queryAccountEntries(AccountEntryQuery q) {
+
+    if((q.institutionId() != null && (q.institutionId().isBlank() || q.institutionId().length() > 64)) ||
+      (q.accountReference() != null && (q.accountReference().isBlank() || q.accountReference().length() > 64)) ||
+      (q.simulationRunId() != null && (q.simulationRunId().isBlank() || q.simulationRunId().length() > 64))){
+      throw new IllegalArgumentException("Institution id, Account Reference and Simulation Run Id must be lesser than 64 char");
+    }
+    if(q.currency() != null && !q.currency().matches("^[A-Z]{3}$")){
+      throw new IllegalArgumentException("Invalid currency input");
+    }
+    if(q.limit() < 1 || q.limit() > 100 || q.offset() < 0){
+      throw new IllegalArgumentException("Limit and offset should follow the input rules");
+    }
+    if (q.from() != null && q.to() != null && q.from().isAfter(q.to())) {
+      throw new IllegalArgumentException("from must be <= to");
+    }
+
+    String runId = normalizeRunId(q.simulationRunId());
+    AccountRef ref = AccountRef.of(q.institutionId(), q.accountReference());
+
+    boolean exists =
+      q.currency() == null
+        ? accountRepository.existsBySimulationRunIdAndInstitutionIdAndAccountReference(
+        runId, q.institutionId(), q.accountReference())
+        : accountRepository
+        .existsBySimulationRunIdAndInstitutionIdAndAccountReferenceAndCurrency(
+          runId, q.institutionId(), q.accountReference(), q.currency());
+    if (!exists) {
+      throw q.currency() == null
+        ? new AccountNotFoundException(runId, ref)
+        : new AccountNotFoundException(runId, ref, q.currency());
+    }
+
+    List<AccountEntryView> accountDetails =
+      journalPostingRepository.findAccountEntries(
+        runId, q.institutionId(), q.accountReference(), q.currency(), q.from(), q.to(), q.limit(), q.offset());
+    long count = journalPostingRepository.countAccountEntries(runId,q.institutionId(),q.accountReference(),q.currency(),q.from(),q.to());
+
+    return new AccountEntries(
+      runId,
+      q.institutionId(),
+      q.accountReference(),
+      new PageResult<>(
+        accountDetails.stream().map(LedgerService::toAccountEntryView).toList(),
+        count));
+  }
+
+  private static AccountEntryViewResponse toAccountEntryView(AccountEntryView r) {
+    return new AccountEntryViewResponse(
+      r.postingId(), r.direction(), amount(LedgerInvariants.normalize(r.amount())), r.currency(),
+      r.sequenceNum(), r.entryId(), r.transactionId(), r.entryType(), r.reversesEntryId(),
+      r.virtualTimestamp(), r.postedAt(), r.description(), r.provenance());
+  }
+
 }

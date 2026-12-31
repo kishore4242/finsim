@@ -11,7 +11,7 @@ public interface JournalEntryRepository extends JpaRepository<JournalEntryEntity
   Optional<JournalEntryEntity> findBySimulationRunIdAndIdempotencyKey(
       String simulationRunId, String idempotencyKey);
 
-  List<JournalEntryEntity> findBySimulationRunIdAndTransactionIdOrderByCreatedAtAsc(
+  List<JournalEntryEntity> findBySimulationRunIdAndTransactionIdOrderByCreatedAtAscIdAsc(
       String simulationRunId, String transactionId);
 
   List<JournalEntryEntity> findBySimulationRunIdOrderByCreatedAtAsc(String simulationRunId);

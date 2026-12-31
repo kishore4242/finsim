@@ -43,6 +43,12 @@ public final class LedgerExceptions {
               .formatted(
                   account.institutionId(), account.accountReference(), currency, simulationRunId));
     }
+
+    public AccountNotFoundException(String simulationRunId, AccountRef account){
+      super(          "Account %s:%s not found in run '%s'"
+        .formatted(
+          account.institutionId(), account.accountReference(), simulationRunId));
+    }
   }
 
   public static class JournalEntryNotFoundException extends RuntimeException {
@@ -56,6 +62,14 @@ public final class LedgerExceptions {
       super(
           "Conflicting journal entry already exists in run '%s' for idempotencyKey '%s'"
               .formatted(simulationRunId, idempotencyKey));
+    }
+  }
+
+  public static class TransactionNotFoundException extends RuntimeException{
+    public TransactionNotFoundException(String runId, String transcationId){
+      super(
+        "Transaction %s not found for given %s".formatted(transcationId,runId)
+      );
     }
   }
 }

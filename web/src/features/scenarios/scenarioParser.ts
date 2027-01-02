@@ -474,7 +474,7 @@ function parseAccountEndpoint(
   return { institutionId: inst, accountReference: acc, qualified: `${inst}:${acc}` };
 }
 
-function parseIsoDurationNanos(raw: string): bigint | null {
+export function parseIsoDurationNanos(raw: string): bigint | null {
   const match = ISO_DURATION_RE.exec(raw.trim());
   if (!match) return null;
   const [, sign, daysStr, hoursStr, minutesStr, secondsStr, fracStr] = match;
@@ -495,7 +495,7 @@ function parseIsoDurationNanos(raw: string): bigint | null {
   return sign === "-" ? -total : total;
 }
 
-function parseIsoInstantNanos(raw: string): bigint | null {
+export function parseIsoInstantNanos(raw: string): bigint | null {
   const match = ISO_INSTANT_RE.exec(raw.trim());
   if (!match) return null;
   const [, yearStr, monthStr, dayStr, hourStr, minuteStr, secondStr, fracStr] = match;
@@ -519,6 +519,65 @@ function parseIsoInstantNanos(raw: string): bigint | null {
   }
   const nanos = fracStr ? BigInt(fracStr.padEnd(9, "0")) : 0n;
   return BigInt(utcMs) * 1_000_000n + nanos;
+}
+
+/** Formats exact epoch nanoseconds as canonical ISO-8601 UTC text matching Java `Instant.toString()` (0, 3, 6, or 9 fractional digits). */
+export function formatIsoInstantNanos(epochNanos: bigint): string {
+  let seconds = epochNanos / NANOS_PER_SECOND;
+  let nanos = epochNanos % NANOS_PER_SECOND;
+  if (nanos < 0n) {
+    seconds -= 1n;
+    nanos += NANOS_PER_SECOND;
+  }
+  const base = new Date(Number(seconds * 1000n)).toISOString().replace(".000Z", "");
+  if (nanos === 0n) {
+    return `${base}Z`;
+  }
+  const rawFrac = nanos.toString().padStart(9, "0");
+  let frac: string;
+  if (nanos % 1_000_000n === 0n) {
+    frac = rawFrac.slice(0, 3);
+  } else if (nanos % 1_000n === 0n) {
+    frac = rawFrac.slice(0, 6);
+  } else {
+    frac = rawFrac;
+  }
+  return `${base}.${frac}Z`;
+}
+
+/** Formats exact duration nanoseconds as canonical ISO-8601 text matching Java `Duration.toString()`. */
+export function formatIsoDurationNanos(durationNanos: bigint): string {
+  if (durationNanos === 0n) {
+    return "PT0S";
+  }
+  let seconds = durationNanos / NANOS_PER_SECOND;
+  let nanos = durationNanos % NANOS_PER_SECOND;
+  if (nanos < 0n) {
+    seconds -= 1n;
+    nanos += NANOS_PER_SECOND;
+  }
+  const hours = seconds / 3600n;
+  const minutes = (seconds % 3600n) / 60n;
+  const secs = seconds % 60n;
+  let out = "PT";
+  if (hours !== 0n) out += `${hours}H`;
+  if (minutes !== 0n) out += `${minutes}M`;
+  if (secs === 0n && nanos === 0n && out.length > 2) {
+    return out;
+  }
+  if (secs < 0n && nanos > 0n) {
+    out += secs === -1n ? "-0" : `${secs + 1n}`;
+  } else {
+    out += `${secs}`;
+  }
+  if (nanos > 0n) {
+    const frac = (secs < 0n ? NANOS_PER_SECOND - nanos : nanos)
+      .toString()
+      .padStart(9, "0")
+      .replace(/0+$/, "");
+    out += `.${frac}`;
+  }
+  return `${out}S`;
 }
 
 function optionalDuration(

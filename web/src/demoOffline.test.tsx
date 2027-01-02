@@ -124,6 +124,19 @@ const CHANGES: [string, () => Promise<void>, string | RegExp][] = [
     },
     "+24h",
   ],
+  [
+    "a restored snapshot",
+    async () => {
+      const { snapshotId } = demoEngine.captureSnapshot("start");
+      addTimeout();
+      await open("workbench");
+      await click(/^Virtual/);
+      fireEvent.change(screen.getByLabelText("Snapshot name"), { target: { value: "with a rule" } });
+      await click("Save Snapshot");
+      demoEngine.restoreSnapshot(snapshotId);
+    },
+    "Restore with a rule",
+  ],
 ];
 
 let fresh: ReturnType<typeof demoState>;
@@ -131,6 +144,7 @@ let fresh: ReturnType<typeof demoState>;
 beforeEach(() => {
   vi.useFakeTimers();
   resetDemoEngine();
+  for (const { snapshotId } of demoEngine.listSnapshots()) demoEngine.retireSnapshot(snapshotId);
   window.localStorage.clear();
   fresh = demoState();
   vi.spyOn(window, "confirm").mockReturnValue(true);

@@ -13,6 +13,7 @@ FinSim isolates mutable simulation runs without restarting JVMs or PostgreSQL co
 - **Durable activation ([#360](https://github.com/mhnuk2007/finsim/issues/360)).** Restore and reset commit the new rows and the `RESTORE_PENDING` pointer together. In `simulation_state`, `active_run_id` identifies the target and `source_run_id` identifies the live run at the start of the transition. The snapshot's original run can be different. The status API keeps the last active run ID until activation succeeds.
   - The coordinator keeps the exclusive drain while participants commit and restore extensions reconnect timers. After activation, a second transaction publishes `ACTIVE` only for the same boot and pending target. Both transactions take the lifecycle advisory lock independently.
   - If activation or publication fails, the coordinator attempts to mark that target `FAILED_RESTORE` before releasing the drain. A failed marker write leaves admission closed even when PostgreSQL still shows `RESTORE_PENDING`. A reset can retry recovery after the drain ends.
+- **Ended runs ([#563](https://github.com/mhnuk2007/finsim/issues/563)).** The transaction that publishes `ACTIVE` also writes the run that ended, and whether a reset or a snapshot restore ended it, to `simulation_ended_runs` (V24). A request can name its run in `FinSim-Simulation-Run`. `SimulationRunContext` compares it with the run of the work permit, and a different run ends the request with `409 SIMULATION_RUN_ENDED` before any write or participant call. A run that is not in the table ended by a recovery.
 - **Startup and recovery.** Startup logs an interrupted transition and initializes a fresh baseline. Startup and recovery reset archive the superseded pending or failed row in `simulation_interrupted_runs` (V16) in the same transaction that replaces it. Archived `RESTORE_PENDING` means activation was never confirmed. For legacy rows the source can be unknown. Baseline initialization failure prevents readiness.
 
 ## 2. Known Boundaries & Failure Recovery (`FAILED_RESTORE`)
@@ -20,6 +21,56 @@ FinSim isolates mutable simulation runs without restarting JVMs or PostgreSQL co
 - **Boot-scoped virtual clock callbacks (`422 SNAPSHOT_INCOMPATIBLE`):** Because scheduled `VirtualClock` callbacks are in-memory `Runnable`s, full `VirtualClockSnapshot` objects are retained in memory keyed by `snapshotId` for the current JVM `bootId`, while `simulation_snapshots.payload_json` persists SHA-256 checksummed JSON metadata, ledger balances/holds, active `fault_rules`, and versioned per-rule PRNG cursors. Restoring a snapshot captured in an earlier JVM boot is rejected cleanly with `422 SNAPSHOT_INCOMPATIBLE`.
 - **External institution state:** FinSim never mutates external participant banks or ATMs directly (`samples/bank-*`, `samples/atm-java`). External sample containers preserve their own in-memory balances/cassettes unless restarted independently.
 - **Recovering from `FAILED_RESTORE`:** Read-only endpoints (`GET /api/v1/simulations/status`, `GET /api/v1/clock`, `GET /api/v1/transfers/*`) remain available for diagnostics while mutating endpoints return `500 SIMULATION_RESTORE_FAILED`. Run `POST /api/v1/simulations/reset` to clear ephemeral state and start a fresh `ACTIVE` baseline run.
+
+### What stays in memory
+
+| Collection | Owner | Grows with | Ends |
+| --- | --- | --- | --- |
+| Clock images of snapshots | API, `SimulationLifecycleService` | Each capture, up to `finsim.simulation.max-snapshots` | When the snapshot is retired, or with the process |
+| Scheduled clock callbacks | API, `VirtualClock` | Each open card hold of the active run | When the hold is settled, voided or expired, or its run ends |
+| Random streams of fault rules | API, `FaultEvaluator` | Each active fault rule with a probability | With the rule, a reset or a restore |
+| Last store ID of an institution | API, `ParticipantClient` | Each base URL that an institution had | With the process |
+| Idempotency keys, legs and reversed debits | Each sample bank | Each payment leg | With the bank's process. A reset or a restart of the API does not touch them |
+| Idempotency keys and dispenses | Sample ATM | Each dispense | With the ATM's process |
+
+Everything else, such as runs, journals, traces, the captured state of a snapshot and platform idempotency keys, is in PostgreSQL and stays there.
+
+**Snapshots.** `finsim.simulation.max-snapshots` (`FINSIM_SIMULATION_MAX_SNAPSHOTS`, default `100`) bounds how many a server holds. At the limit a capture gets `409 SNAPSHOT_LIMIT_REACHED`, before other requests are turned away for it, and nothing is dropped in its place. `GET /api/v1/simulations/snapshots` lists them with `restorable`, and `GET /api/v1/simulations/status` gives their number, the limit and the time of the oldest. `DELETE /api/v1/simulations/snapshots/{snapshotId}` retires one:
+
+- Its clock image and its place are released. The row stays with `retired_at`, and runs, journals and traces do not change.
+- A later restore gets `410 SNAPSHOT_RETIRED`. A restore that has already begun finishes.
+- After a restart of the API an earlier snapshot has `restorable: false` and takes no place.
+- The list has at most `max-snapshots` entries: first all that this boot can restore, then the newest of the earlier ones. The database keeps every row, so it can hold more snapshots than the list shows. Retiring a listed one makes room for the next older.
+- A capture or a restore that fails takes no place and releases none.
+
+To tell the states apart: `restorable: true` in the list, `restorable: false` for an earlier boot (a restore gets `422 SNAPSHOT_INCOMPATIBLE`), not in the list but `410 SNAPSHOT_RETIRED` once retired, and `422 SNAPSHOT_INTEGRITY_FAILED` when the stored state no longer matches its checksum. Only a restore reads that state, so the list does not show the last one.
+
+**Measured.** One session is a card hold, a payment, a payment whose reply is lost and then resolved, a snapshot, its restore and a reset. Live heap after a full collection, API and two Java banks on one GitHub runner (AMD EPYC 7763, Java 21, `-Xmx512m`, PostgreSQL 17), 2 January 2027:
+
+| State | Snapshots held | Live heap of the API | Waiting callbacks | Legs in `bank-a` | Live heap of `bank-a` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 50 sessions, each snapshot retired | 0 | 44.5 MiB | 0 | 100 | 13.7 MiB |
+| 100 more, none retired | 100 | 44.7 MiB | 0 | 300 | 13.9 MiB |
+| All retired | 0 | 44.7 MiB | 0 | 300 | 13.9 MiB |
+| 500 more, each retired | 0 | 44.8 MiB | 0 | 1,300 | 14.7 MiB |
+| API restarted alone | 0 | not measured | 0 | 1,300 | not measured |
+
+Before snapshots could be retired, the same 650 sessions left 651 clock images in the API, one of them from an extra capture, and nothing but a restart released them. With the limit raised, 10,000 held snapshots took 2.3 MiB, about 245 bytes each. Card holds are left out of a clock image, since a restore schedules them again, and nothing else schedules callbacks today. The limit is therefore there for what a later callback may hold, more than for today's size. A bank keeps about 0.9 KiB for each leg and nothing in the API can release it. After the restart a snapshot of the earlier boot was listed with `restorable: false` and refused with `422`, and the bank still had every leg.
+
+
+### Snapshots and reset in the Cockpit
+
+The clock in the header opens a panel with **Save Snapshot**, **Restore**, **Retire** and **Reset Simulation**, for a Live simulation and for Demo Mode.
+
+- **A restore or a reset moves every client.** The Cockpit asks first. Afterwards it closes the open payment and reads transfers, faults, the clock and card holds of the new run, as it does when another client starts one.
+- **The list is the server's.** It shows the snapshots that the running server can restore, whichever client saved them, and how many of its places they take. While the panel is open it is read every 5 seconds. When it cannot be read, the panel says so and keeps the last one. A snapshot can also be restored by its ID.
+- **History holds the snapshots of earlier boots.** They can't be restored and take no place, so they have no buttons. A list that was read before a restart moves there as soon as the status names the new boot.
+- **At the limit Save Snapshot is locked** until a snapshot is retired. **Retire** ends one for every client, after a question, and needs no active run. An older answer that arrives later does not bring it back.
+- **When the controls are locked.** All of them follow `finsim.simulation.control-enabled`, like the clock. Snapshots need an `ACTIVE` run. While the server reports a failed restore, a pending one or draining, the clock can be read but not advanced, and after a failed restore only the reset is offered. A status that cannot be read does not lock the clock.
+- **An answer that says nothing certain** (none at all, a gateway error such as `504`, or a success that cannot be read) is shown as a change that may have been applied. The Cockpit reads the status again and sends nothing twice.
+- **An unsettled transfer blocks a snapshot** with `409 RECONCILIATION_REQUIRED`. Resolve it first.
+- **Demo Mode follows the same rules in the browser.** A restore brings back balances, open card holds, fault rules with their random streams and the virtual clock, and starts a new session without payments. Institutions and networks stay. A snapshot ends with the page or when it is retired, and there is no limit on how many are kept.
+- **Cards lists the holds of the current run that were made in this tab.** A hold that a restore brings back still reserves its money, but is not listed there.
 
 ### Fault generator replay
 

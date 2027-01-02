@@ -4,15 +4,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.jayway.jsonpath.JsonPath;
 import io.github.mhnuk2007.finsim.faults.FaultService;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.PaymentCallOutcome;
+import io.github.mhnuk2007.finsim.transfer.internal.TransferTraceRecorder;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -20,8 +24,11 @@ import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -29,7 +36,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import(TestcontainersConfiguration.class)
@@ -39,7 +48,9 @@ class TransferWorkflowTests {
   int port;
 
   @MockitoBean ParticipantClient participantClient;
+  @MockitoSpyBean TransferTraceRecorder recorder;
   @Autowired FaultService faultService;
+  @Autowired JdbcTemplate jdbc;
 
   @BeforeEach
   void cleanFaultRules() {
@@ -1337,5 +1348,83 @@ class TransferWorkflowTests {
             eq("http://localhost:9001"),
             argThat(k -> k != null && k.endsWith("-rev") && !k.equals(txId + "-rev")),
             any());
+  }
+
+  @Test
+  @DisplayName(
+      "Issue #582: a payment that /resolve takes over while it runs returns 409 CONCURRENT_MODIFICATION")
+  void paymentChangedByAnotherRequestHasItsOwnErrorCode() throws Exception {
+    String key = randomKey();
+    String payload = transferJson("bank-a", "ACC-1", "bank-b", "ACC-2", "100.00", "REF-582");
+    for (String leg : List.of("DEBIT", "CREDIT")) {
+      when(participantClient.queryLegStatus(any(), any(), eq(leg)))
+          .thenAnswer(
+              call ->
+                  Optional.of(
+                      new ParticipantClient.LegResponsePayload(
+                          call.getArgument(1), leg, "COMPLETED", null, "ack-582", "SYNTHETIC")));
+    }
+    when(participantClient.applyLeg(any(), argThat(k -> k != null && k.endsWith("-debit")), any()))
+        .thenReturn(PaymentCallOutcome.completed("deb-582"));
+    var txId = new AtomicReference<String>();
+    when(participantClient.applyLeg(any(), argThat(k -> k != null && k.endsWith("-credit")), any()))
+        .thenReturn(PaymentCallOutcome.completed("cred-582"));
+    // Before the answer to the credit is saved, another client resolves the transfer as stale.
+    doAnswer(
+            recorded -> {
+              String id = recorded.getArgument(0);
+              txId.set(id);
+              // In another thread, since the recorder is called in a transaction.
+              CompletableFuture.runAsync(
+                      () ->
+                          jdbc.update(
+                              "update transfers set updated_at = updated_at - interval '1 hour' where id = ?",
+                              id))
+                  .join();
+              assertThat(JsonPath.<String>read(postResolve(id).body(), "$.state"))
+                  .isEqualTo("COMPLETED");
+              return recorded.callRealMethod();
+            })
+        .when(recorder)
+        .recordOutboundCall(any(), eq("credit_destination"), any(), any(), any(), any(), any());
+
+    HttpResponse<String> first = postTransfer("sandbox", key, payload);
+    assertThat(first.statusCode()).isEqualTo(409);
+    assertThat(JsonPath.<String>read(first.body(), "$.code")).isEqualTo("CONCURRENT_MODIFICATION");
+
+    String id = txId.get();
+    verify(participantClient, times(1)).applyLeg(any(), eq(id + "-debit"), any());
+    verify(participantClient, times(1)).applyLeg(any(), eq(id + "-credit"), any());
+    var before = financialEffects(id);
+    clearInvocations(participantClient);
+
+    // What the message advises: the same request with the same key tells how the payment ended.
+    HttpResponse<String> replay = postTransfer("sandbox", key, payload);
+    assertThat(replay.statusCode()).isEqualTo(200);
+    assertThat(JsonPath.<String>read(replay.body(), "$.transactionId")).isEqualTo(id);
+    assertThat(JsonPath.<String>read(replay.body(), "$.state")).isEqualTo("COMPLETED");
+    HttpResponse<String> changed =
+        postTransfer(
+            "sandbox",
+            key,
+            transferJson("bank-a", "ACC-1", "bank-b", "ACC-2", "100.01", "REF-582"));
+    assertThat(changed.statusCode()).isEqualTo(409);
+    assertThat(JsonPath.<String>read(changed.body(), "$.code")).isEqualTo("IDEMPOTENCY_CONFLICT");
+    verifyNoInteractions(participantClient);
+    assertThat(financialEffects(id)).isEqualTo(before);
+  }
+
+  private Map<String, Object> financialEffects(String txId) {
+    return jdbc.queryForMap(
+        """
+        SELECT (SELECT count(*) FROM transfers WHERE simulation_run_id = t.simulation_run_id) AS transfers,
+               (SELECT count(*) FROM journal_postings WHERE simulation_run_id = t.simulation_run_id) AS postings,
+               (SELECT settled_balance FROM accounts WHERE simulation_run_id = t.simulation_run_id
+                  AND institution_id = 'bank-a' AND account_reference = 'ACC-1' AND currency = 'USD') AS source,
+               (SELECT settled_balance FROM accounts WHERE simulation_run_id = t.simulation_run_id
+                  AND institution_id = 'bank-b' AND account_reference = 'ACC-2' AND currency = 'USD') AS destination
+          FROM transfers t WHERE t.id = ?
+        """,
+        txId);
   }
 }

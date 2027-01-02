@@ -41,7 +41,10 @@ import io.github.mhnuk2007.finsim.sim.VirtualClockSnapshotParticipant;
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SimulationSnapshotSummary;
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SimulationStatusResponse;
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SimulationTransitionResponse;
+import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SnapshotRetention;
 import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.InvalidSimulationRequestException;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SnapshotLimitReachedException;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SnapshotRetiredException;
 import io.github.mhnuk2007.finsim.simulation.SimulationProperties.BaselineBalanceProperty;
 import io.github.mhnuk2007.finsim.simulation.internal.SimulationAdvisoryLock;
 import io.github.mhnuk2007.finsim.simulation.internal.SimulationSnapshotEntity;
@@ -54,19 +57,25 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.data.domain.Limit;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -140,6 +149,8 @@ public class SimulationLifecycleService {
 
   record ExtensionState(int version, JsonNode state) {}
 
+  private record HeldSnapshot(VirtualClockSnapshot clock, Instant createdAt) {}
+
   record SimulationSnapshotPayload(
       int schemaVersion,
       String bootId,
@@ -164,7 +175,12 @@ public class SimulationLifecycleService {
   private final Clock wallClock;
   private final TransactionTemplate transactionTemplate;
   private final ObjectMapper objectMapper;
-  private final Map<String, VirtualClockSnapshot> clockSnapshots = new ConcurrentHashMap<>();
+  // At most properties.maxSnapshots(). An image leaves with its retirement or with the boot.
+  // Never changed in place: a change publishes a new map, so that one read sees one state.
+  private volatile Map<String, HeldSnapshot> heldSnapshots = Map.of();
+  // A snapshot is a row and an image. Held while both change, and while both are read, so that
+  // nobody sees one without the other. Taken before a database connection, never after.
+  private final ReentrantLock snapshotLock = new ReentrantLock();
 
   private final List<SimulationSnapshotExtension> extensions;
 
@@ -253,7 +269,7 @@ public class SimulationLifecycleService {
       if (freshRunId == null) {
         throw new IllegalStateException("Startup simulation initialization returned null runId.");
       }
-      clockSnapshots.clear();
+      changeHeldSnapshots(Map::clear);
       virtualClock.reset(baselineTime);
       faultService.evaluator().resetAll();
       coordinator.initializeState(freshRunId, SimulationLifecycleState.ACTIVE);
@@ -278,11 +294,13 @@ public class SimulationLifecycleService {
           "Snapshot 'name' must not exceed " + MAX_SNAPSHOT_NAME_LENGTH + " characters.");
     }
 
+    requireFreeSnapshotPlace(); // Refuse before the drain turns other requests away.
     return coordinator.captureSnapshot(
         normalizedName,
         description,
         virtualClock.now(),
         captured -> {
+          requireFreeSnapshotPlace(); // Exact here, where no other capture can run.
           VirtualClockSnapshotParticipant.State clockState =
               extractParticipantState(
                   captured,
@@ -309,53 +327,118 @@ public class SimulationLifecycleService {
                     extractParticipantState(captured, extension.id(), JsonNode.class)));
           }
 
-          SimulationSnapshotEntity persisted =
-              transactionTemplate.execute(
-                  status -> {
-                    advisoryLock.acquireInTransaction();
-                    List<AccountSnapshotEntry> accountEntries =
-                        snapshotLedgerAccounts(captured.sourceRunId());
-                    List<FaultRuleDto> activeRules = faultService.snapshotActiveRules();
-                    Map<String, PrngSnapshotEntry> sortedPrngs = new TreeMap<>();
-                    for (Map.Entry<String, DeterministicRandom.State> e :
-                        faultPrngState.prngStates().entrySet()) {
-                      sortedPrngs.put(e.getKey(), new PrngSnapshotEntry(e.getValue()));
-                    }
+          snapshotLock.lock();
+          try {
+            SimulationSnapshotEntity persisted =
+                transactionTemplate.execute(
+                    status -> {
+                      advisoryLock.acquireInTransaction();
+                      List<AccountSnapshotEntry> accountEntries =
+                          snapshotLedgerAccounts(captured.sourceRunId());
+                      List<FaultRuleDto> activeRules = faultService.snapshotActiveRules();
+                      Map<String, PrngSnapshotEntry> sortedPrngs = new TreeMap<>();
+                      for (Map.Entry<String, DeterministicRandom.State> e :
+                          faultPrngState.prngStates().entrySet()) {
+                        sortedPrngs.put(e.getKey(), new PrngSnapshotEntry(e.getValue()));
+                      }
 
-                    SimulationSnapshotPayload payload =
-                        new SimulationSnapshotPayload(
-                            PAYLOAD_SCHEMA_VERSION,
-                            captured.bootId(),
-                            clockSnapshot.now(),
-                            clockSnapshot.baseline(),
-                            clockSnapshot.nextSequence(),
-                            clockSnapshot.pendingEvents(),
-                            accountEntries,
-                            activeRules,
-                            sortedPrngs,
-                            extensionStates);
-                    String payloadJson = serializePayload(payload);
-                    String checksum = sha256Hex(payloadJson);
+                      SimulationSnapshotPayload payload =
+                          new SimulationSnapshotPayload(
+                              PAYLOAD_SCHEMA_VERSION,
+                              captured.bootId(),
+                              clockSnapshot.now(),
+                              clockSnapshot.baseline(),
+                              clockSnapshot.nextSequence(),
+                              clockSnapshot.pendingEvents(),
+                              accountEntries,
+                              activeRules,
+                              sortedPrngs,
+                              extensionStates);
+                      String payloadJson = serializePayload(payload);
+                      String checksum = sha256Hex(payloadJson);
 
-                    SimulationSnapshotEntity entity =
-                        new SimulationSnapshotEntity(
-                            captured.snapshotId(),
-                            normalizedName,
-                            description,
-                            captured.sourceRunId(),
-                            captured.bootId(),
-                            clockSnapshot.now(),
-                            payloadJson,
-                            checksum,
-                            captured.createdAt());
-                    return snapshotRepository.save(entity);
-                  });
-          if (persisted == null) {
-            throw new IllegalStateException("Snapshot persistence returned null.");
+                      SimulationSnapshotEntity entity =
+                          new SimulationSnapshotEntity(
+                              captured.snapshotId(),
+                              normalizedName,
+                              description,
+                              captured.sourceRunId(),
+                              captured.bootId(),
+                              clockSnapshot.now(),
+                              payloadJson,
+                              checksum,
+                              // As PostgreSQL stores it, so that a later read gives the same time.
+                              captured.createdAt().truncatedTo(ChronoUnit.MICROS));
+                      return snapshotRepository.save(entity);
+                    });
+            if (persisted == null) {
+              throw new IllegalStateException("Snapshot persistence returned null.");
+            }
+            HeldSnapshot image = new HeldSnapshot(clockSnapshot, persisted.getCreatedAt());
+            changeHeldSnapshots(held -> held.put(persisted.getSnapshotId(), image));
+            return toSummary(persisted);
+          } finally {
+            snapshotLock.unlock();
           }
-          clockSnapshots.put(persisted.getSnapshotId(), clockSnapshot);
-          return toSummary(persisted);
         });
+  }
+
+  private void changeHeldSnapshots(Consumer<Map<String, HeldSnapshot>> change) {
+    snapshotLock.lock();
+    try {
+      Map<String, HeldSnapshot> next = new HashMap<>(heldSnapshots);
+      change.accept(next);
+      heldSnapshots = Map.copyOf(next);
+    } finally {
+      snapshotLock.unlock();
+    }
+  }
+
+  private void requireFreeSnapshotPlace() {
+    if (heldSnapshots.size() >= properties.maxSnapshots()) {
+      throw new SnapshotLimitReachedException(properties.maxSnapshots());
+    }
+  }
+
+  /**
+   * The snapshots that were not retired: all that this boot can restore, then the newest of the
+   * others, together at most {@link SimulationProperties#maxSnapshots()}.
+   */
+  public List<SimulationSnapshotSummary> listSnapshots() {
+    snapshotLock.lock();
+    try {
+      Set<String> held = heldSnapshots.keySet();
+      List<SimulationSnapshotSummary> snapshots =
+          new ArrayList<>(snapshotRepository.findRestorable(held));
+      int left = properties.maxSnapshots() - snapshots.size();
+      if (left > 0) {
+        snapshots.addAll(snapshotRepository.findNotRestorable(held, Limit.of(left)));
+      }
+      return snapshots;
+    } finally {
+      snapshotLock.unlock();
+    }
+  }
+
+  /**
+   * Ends a snapshot on request: its clock image is released and its row stays as history. Retiring
+   * it again changes nothing. A restore that already holds the image finishes.
+   */
+  public void retireSnapshot(String snapshotId) {
+    controlGuard.requireControlEnabled("DELETE /api/v1/simulations/snapshots/{snapshotId}");
+    String trimmedId = snapshotId.trim();
+    snapshotLock.lock();
+    try {
+      Integer found =
+          transactionTemplate.execute(
+              status -> snapshotRepository.retire(trimmedId, Instant.now(wallClock)));
+      if (found == null || found == 0) {
+        throw new SnapshotNotFoundException(trimmedId);
+      }
+      changeHeldSnapshots(held -> held.remove(trimmedId));
+    } finally {
+      snapshotLock.unlock();
+    }
   }
 
   /**
@@ -369,10 +452,23 @@ public class SimulationLifecycleService {
     }
     String trimmedId = snapshotId.trim();
 
-    SimulationSnapshotEntity entity =
-        snapshotRepository
-            .findById(trimmedId)
-            .orElseThrow(() -> new SnapshotNotFoundException(trimmedId));
+    // Only the lookup waits for a capture or a retirement. With its image in hand, a restore
+    // finishes whatever happens to the snapshot.
+    HeldSnapshot held;
+    SimulationSnapshotEntity entity;
+    snapshotLock.lock();
+    try {
+      held = heldSnapshots.get(trimmedId);
+      entity =
+          snapshotRepository
+              .findById(trimmedId)
+              .orElseThrow(() -> new SnapshotNotFoundException(trimmedId));
+    } finally {
+      snapshotLock.unlock();
+    }
+    if (entity.getRetiredAt() != null) {
+      throw new SnapshotRetiredException(trimmedId, entity.getRetiredAt());
+    }
 
     String actualChecksum = sha256Hex(entity.getPayloadJson());
     if (!MessageDigest.isEqual(
@@ -390,8 +486,7 @@ public class SimulationLifecycleService {
               .formatted(trimmedId, entity.getBootId(), activeBootId));
     }
 
-    VirtualClockSnapshot clockSnapshot = clockSnapshots.get(trimmedId);
-    if (clockSnapshot == null) {
+    if (held == null) {
       throw new SnapshotIncompatibleException(
           "Snapshot '%s' has no active in-memory virtual clock image for boot '%s'."
               .formatted(trimmedId, activeBootId));
@@ -418,7 +513,7 @@ public class SimulationLifecycleService {
         VirtualClockSnapshotParticipant.PARTICIPANT_ID,
         new ParticipantStateEntry(
             VirtualClockSnapshotParticipant.STATE_VERSION,
-            new VirtualClockSnapshotParticipant.State(payload.bootId(), clockSnapshot)));
+            new VirtualClockSnapshotParticipant.State(payload.bootId(), held.clock())));
     participantEntries.put(
         FaultEvaluatorSnapshotParticipant.PARTICIPANT_ID,
         new ParticipantStateEntry(
@@ -454,6 +549,7 @@ public class SimulationLifecycleService {
             reconstructed,
             targetRunId,
             activation(
+                RunEnd.SNAPSHOT_RESTORE,
                 runId -> {
                   faultService.replaceRules(payload.faultRules());
                   restoreLedgerBalances(runId, entity.getVirtualTimestamp(), payload.accounts());
@@ -483,6 +579,7 @@ public class SimulationLifecycleService {
         coordinator.reset(
             context,
             activation(
+                RunEnd.RESET,
                 runId -> {
                   faultService.replaceRules(List.of());
                   postConfiguredBaselineBalances(runId, baselineTime);
@@ -496,20 +593,23 @@ public class SimulationLifecycleService {
   }
 
   /** Both transactions run under the same drain, with no connection held during activation. */
-  private PersistenceStep activation(Consumer<String> persistRows) {
+  private PersistenceStep activation(RunEnd endedBy, Consumer<String> persistRows) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new IllegalStateException(
           "Simulation activation requires its own transaction boundaries");
     }
-    return new Activation(persistRows);
+    return new Activation(endedBy, persistRows);
   }
 
   private final class Activation implements PersistenceStep, TransactionSynchronization {
     private final String bootId = coordinator.bootId();
+    private final RunEnd endedBy;
     private final Consumer<String> persistRows;
+    private String source;
     private boolean mayHaveCommitted;
 
-    Activation(Consumer<String> persistRows) {
+    Activation(RunEnd endedBy, Consumer<String> persistRows) {
+      this.endedBy = endedBy;
       this.persistRows = persistRows;
     }
 
@@ -526,7 +626,7 @@ public class SimulationLifecycleService {
     @Override
     public void execute(String targetRunId) {
       // Resolve the live source only after the coordinator has drained work.
-      String source = coordinator.status().activeRunId();
+      source = coordinator.status().activeRunId();
       transactionTemplate.executeWithoutResult(
           status -> {
             advisoryLock.acquireInTransaction();
@@ -552,11 +652,13 @@ public class SimulationLifecycleService {
         transactionTemplate.executeWithoutResult(
             status -> {
               advisoryLock.acquireInTransaction();
-              if (stateRepository.finishPending(
-                      bootId, targetRunId, outcome.name(), Instant.now(wallClock))
-                  != 1) {
+              Instant now = Instant.now(wallClock);
+              if (stateRepository.finishPending(bootId, targetRunId, outcome.name(), now) != 1) {
                 throw new IllegalStateException(
                     "Pending simulation target has been superseded: " + targetRunId);
+              }
+              if (outcome == SimulationLifecycleState.ACTIVE) {
+                stateRepository.recordEnd(source, endedBy.name(), now);
               }
             });
       } catch (RuntimeException failure) {
@@ -571,8 +673,16 @@ public class SimulationLifecycleService {
     }
   }
 
+  /** What ended a run that is not active. An unknown run counts as a recovery. */
+  public RunEnd endOf(String runId) {
+    return stateRepository.findEnd(runId).map(RunEnd::valueOf).orElse(RunEnd.RECOVERY);
+  }
+
   public SimulationStatusResponse status() {
     SimulationCoordinator.Status status = coordinator.status();
+    // Read once for the number and the oldest. Without the lock: the status must not wait for the
+    // database.
+    Collection<HeldSnapshot> held = heldSnapshots.values();
     return new SimulationStatusResponse(
         status.activeRunId(),
         status.lifecycleState(),
@@ -580,7 +690,14 @@ public class SimulationLifecycleService {
         virtualClock.now(),
         status.inFlightOperations(),
         status.draining(),
-        controlGuard.isControlEnabled());
+        controlGuard.isControlEnabled(),
+        new SnapshotRetention(
+            held.size(),
+            properties.maxSnapshots(),
+            held.stream()
+                .map(HeldSnapshot::createdAt)
+                .min(Comparator.naturalOrder())
+                .orElse(null)));
   }
 
   private void postConfiguredBaselineBalances(String runId, Instant virtualTimestamp) {
@@ -758,6 +875,7 @@ public class SimulationLifecycleService {
         entity.getBootId(),
         entity.getVirtualTimestamp(),
         entity.getCreatedAt(),
-        entity.getChecksumSha256());
+        entity.getChecksumSha256(),
+        true);
   }
 }

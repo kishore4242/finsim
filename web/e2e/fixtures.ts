@@ -1,4 +1,5 @@
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
+import type { FakeSimulation } from "../src/test/fakeSimulation";
 
 export const test = base.extend({
   page: async ({ page }, use) => {
@@ -16,5 +17,14 @@ export const test = base.extend({
     expect(backendRequests, "Demo Mode must not call a backend").toEqual([]);
   },
 });
+
+/** Answers the requests of a page in Live mode from a server in this process. */
+export async function connect(page: Page, server: FakeSimulation) {
+  await page.route(/\/(api|actuator)\//, async (route) => {
+    const request = route.request();
+    const { status, json } = await server.answer(request.method(), request.url(), request.postData());
+    await route.fulfill({ status, json });
+  });
+}
 
 export { expect };

@@ -60,6 +60,13 @@ class TransferOrchestratorTest {
     registry = mock(Registry.class);
     participantClient = mock(ParticipantClient.class);
     persistenceHelper = mock(TransferPersistenceHelper.class);
+    doAnswer(
+            call -> {
+              call.getArgument(1, Runnable.class).run();
+              return null;
+            })
+        .when(persistenceHelper)
+        .persistTransfer(any(), any());
     orchestrator =
         new TransferOrchestrator(
             registry, participantClient, persistenceHelper, Clock.fixed(NOW, ZoneOffset.UTC));
@@ -110,7 +117,7 @@ class TransferOrchestratorTest {
     assertThat(resolved.getPendingAction()).isEqualTo(PendingAction.NONE);
     verify(participantClient, never()).queryLegStatus(eq("http://bank-b:9002"), any(), any());
     verify(participantClient, never()).applyLeg(eq("http://bank-b:9002"), any(), any());
-    verify(persistenceHelper, times(1)).persistTransfer(transfer);
+    verify(persistenceHelper, times(1)).persistTransfer(eq(transfer), any());
   }
 
   @Test

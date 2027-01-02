@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import org.springframework.stereotype.Service;
 
@@ -28,6 +29,9 @@ import org.springframework.stereotype.Service;
  *       the leg can be queried later as REJECTED.
  *   <li>Every applied leg can be queried by transactionId, which is how FinSim resolves UNKNOWN
  *       transfers. A leg that never arrived is "not found".
+ *   <li>The ledger has an ID, sent with every reply. This one lives in memory, so each start is a
+ *       new ledger with a new ID, and FinSim does not take "not found" from it for "never
+ *       received".
  *   <li>A reversal is an ordinary CREDIT with its own transactionId and {@code reversalOf} set.
  * </ul>
  */
@@ -62,6 +66,7 @@ public class BankService {
   private final Map<String, Stored> byIdempotencyKey = new HashMap<>();
   private final Map<String, LegRecord> legs = new HashMap<>();
   private final Set<String> reversedDebits = new HashSet<>();
+  private final String storeId = UUID.randomUUID().toString();
   private long sequence = 0;
 
   public BankService(BankProperties props) {
@@ -112,6 +117,10 @@ public class BankService {
     Map<String, String> view = new LinkedHashMap<>();
     balances.forEach((account, amount) -> view.put(account, amount.toPlainString()));
     return view;
+  }
+
+  public String storeId() {
+    return storeId;
   }
 
   public BankProperties properties() {

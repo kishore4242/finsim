@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   CreditCard,
+  FileCode2,
   GitFork,
   Menu,
   Moon,
@@ -40,11 +41,12 @@ import { type CardSession, NO_CARDS } from "@/features/cards/cardSession";
 import { CardsView } from "@/features/cards/CardsView";
 import { FaultsView } from "@/features/faults/FaultsView";
 import { NetworkView } from "@/features/network/NetworkView";
+import { ScenariosView } from "@/features/scenarios/ScenariosView";
 import { TracesView } from "@/features/traces/TracesView";
 import { WorkbenchView } from "@/features/workbench/WorkbenchView";
 
 import { evaluateCockpitRobotsContent, syncRobotsMeta } from "@/lib/robotsMeta";
-import { resolveOutcome } from "@/lib/resolveOutcome";
+import { transferOutcome } from "@/lib/transferOutcome";
 import { PUBLIC_SITE_URL } from "@/lib/siteUrl";
 import {
   buildCockpitSearch,
@@ -59,6 +61,7 @@ type TabId = CockpitTabId;
 const NAV_ITEMS: { id: TabId; label: string; icon: typeof Workflow }[] = [
   { id: "workbench", label: "Workbench", icon: Workflow },
   { id: "cards", label: "Cards", icon: CreditCard },
+  { id: "scenarios", label: "Scenarios", icon: FileCode2 },
   { id: "traces", label: "Traces", icon: Activity },
   { id: "faults", label: "Fault Rules", icon: ShieldAlert },
   { id: "network", label: "Network", icon: NetworkIcon },
@@ -309,7 +312,7 @@ function AppShell({
     upsertTransfer(tx);
     queryClient.invalidateQueries({ queryKey: ["trace", mode, apiBaseUrl, tx.transactionId] });
     queryClient.invalidateQueries({ queryKey: ["card"] });
-    showToast(...resolveOutcome(tx));
+    showToast(...transferOutcome(tx, true));
   };
   const failLeftResolve = (transactionId: string, error: unknown) => {
     if (!isCurrentScope() || activeTransferIdRef.current !== transactionId) return;
@@ -384,6 +387,16 @@ function AppShell({
       queryClient.invalidateQueries();
       showToast("Demo balances, faults, and history reset", "info");
     }, 0);
+  };
+
+  // As after a reset, the views must be in the new scope before a dropped change reports its error.
+  const handleDemoRestored = () => {
+    flushSync(() => {
+      setActiveTransfer(null);
+      setPendingTxId(null);
+      bumpScope();
+    });
+    queryClient.invalidateQueries();
   };
 
   const handleSaveLiveConnection = (trimmedUrl: string, trimmedToken: string) => {
@@ -621,6 +634,9 @@ function AppShell({
               apiBaseUrl={apiBaseUrl}
               operatorToken={operatorToken}
               isCurrentScope={isCurrentScope}
+              run={run}
+              onResetDemo={handleResetDemo}
+              onDemoRestored={handleDemoRestored}
             />
 
             {/* Dual-Mode Switcher */}
@@ -753,6 +769,9 @@ function AppShell({
               onOpenLiveAuth={handleOpenLiveAuth}
             />
           )}
+          {tab === "scenarios" && (
+            <ScenariosView mode={mode} networkId={networkId} />
+          )}
           {tab === "traces" && (
             <TracesView
               mode={mode}
@@ -816,7 +835,7 @@ function UnavailableDemoPayment({
         </p>
         <p>
           {expired
-            ? "It belonged to a Demo session that has ended or runs in another tab. Demo payments are kept in one tab until a reload or a Reset. A payment of this session can have the same ID, and it is another one."
+            ? "It belonged to a Demo session that has ended or runs in another tab. Demo payments are kept in one tab until a reload, a Reset or a restored snapshot. A payment of this session can have the same ID, and it is another one."
             : "This Demo session has no payment with this ID."}
         </p>
       </div>

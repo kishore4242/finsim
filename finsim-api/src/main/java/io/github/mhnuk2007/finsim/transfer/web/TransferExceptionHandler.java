@@ -117,7 +117,11 @@ public class TransferExceptionHandler {
     return ResponseEntity.status(HttpStatus.CONFLICT)
         .body(
             new ErrorResponse(
-                "IDEMPOTENCY_CONFLICT",
-                "Concurrent state modification on transfer. Please retry the request."));
+                ApiErrorCode.CONCURRENT_MODIFICATION.code(),
+                "Another request changed this transfer while this one was processed, so this"
+                    + " response does not establish its outcome. Retrieve the transfer where"
+                    + " possible. If this request had an Idempotency-Key, retry it only unchanged,"
+                    + " with the same key and in the same simulation run. If the active run has"
+                    + " changed, verify the original outcome before you submit another payment."));
   }
 }

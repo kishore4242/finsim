@@ -11,7 +11,7 @@ vi.mock("@/features/workbench/TopologyCanvas", () => ({
 
 const CLOCK = /^GET \/api\/v1\/clock$/;
 const ADVANCE = "POST /api/v1/clock/advance";
-const DENIED = /mutation is disabled in this environment/;
+const DENIED = /control is disabled in this environment/;
 const POLL = 15_100;
 
 /** The servers by the start of their address. */

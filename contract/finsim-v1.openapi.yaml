@@ -45,6 +45,8 @@ paths:
       responses:
         "200":
           description: Institution is healthy.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Health" }
@@ -58,6 +60,8 @@ paths:
       responses:
         "200":
           description: Declared capabilities.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Capabilities" }
@@ -69,7 +73,8 @@ paths:
       summary: Apply one leg (debit or credit) of a payment at this institution.
       description: |
         FinSim sends a DEBIT to the source institution and a CREDIT to the destination institution.
-        The same `Idempotency-Key` with the same body returns the original response.
+        Replaying a successful leg with the same `Idempotency-Key` and body returns 200
+        with the original result. Replaying a business rejection returns the same 422 error.
         The same key with a different body returns 409.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -80,12 +85,16 @@ paths:
             schema: { $ref: "#/components/schemas/PaymentLegRequest" }
       responses:
         "200":
-          description: Replay of an earlier identical request; original result returned.
+          description: Successful payment leg replayed with the same key and body.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PaymentLegResult" }
         "201":
           description: Leg processed.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PaymentLegResult" }
@@ -94,7 +103,9 @@ paths:
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
-          description: Business rejection (for example account closed). Body carries a reason code.
+          description: Business rejection (for example, account closed). The error body carries `code` and `message`.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -114,16 +125,22 @@ paths:
       responses:
         "200":
           description: Current state of the leg.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PaymentLegResult" }
         "400":
           description: The `leg` query parameter is missing or is not a valid direction (`DEBIT` or `CREDIT`).
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
           description: The institution has no record of this leg (it never arrived).
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -146,11 +163,15 @@ paths:
       responses:
         "200":
           description: Replay of an earlier identical dispense command.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DispenseResult" }
         "201":
           description: Physical dispense outcome established or diagnostics pending.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DispenseResult" }
@@ -160,6 +181,8 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
           description: Impossible dispense or conservation/cassette rejection.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -169,17 +192,21 @@ paths:
       tags: [Participant contract]
       operationId: getAtmDispenseStatus
       summary: Query authoritative physical dispense outcome for an ATM withdrawal.
-      description: FinSim uses this during UNKNOWN resolution; returns DIAGNOSTICS_PENDING when unsettled or 404 when never received.
+      description: FinSim uses this during UNKNOWN resolution; returns DIAGNOSTICS_PENDING when unsettled or 404 when never received (see FinSim-Store-Id).
       parameters:
         - $ref: "#/components/parameters/TransactionId"
       responses:
         "200":
           description: Physical dispense status.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DispenseResult" }
         "404":
           description: The ATM terminal has no record of this dispense command.
+          headers:
+            FinSim-Store-Id: { $ref: "#/components/headers/StoreId" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -294,16 +321,23 @@ paths:
       description: |
         Starts a transfer between two institutions on a network. The same `Idempotency-Key`
         with the same body replays the original transfer, and clients should inspect the
-        returned state. Two `409` cases are distinct: a different body returns
+        returned state. Three `409` cases are distinct: a different body returns
         `409 IDEMPOTENCY_CONFLICT`, while a matching replay of a transfer that is `UNKNOWN`
         or stale `IN_PROGRESS` returns `409 RECONCILIATION_REQUIRED` until the transfer is
-        resolved through `POST /api/v1/transfers/{transactionId}/resolve`.
+        resolved through `POST /api/v1/transfers/{transactionId}/resolve`. A payment that
+        another request changed while it ran returns `409 CONCURRENT_MODIFICATION`, which
+        does not establish its outcome. Retrieve the original transfer where possible. Retry an
+        identical request only with the original key in the same simulation run: after a reset
+        or a restore the same key starts a new payment, so verify the original outcome first.
+        With `FinSim-Simulation-Run` a retry cannot reach another run: it answers
+        `409 SIMULATION_RUN_ENDED` instead.
       parameters:
         - name: networkId
           in: path
           required: true
           schema: { type: string }
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/ExpectedSimulationRun"
       requestBody:
         required: true
         content:
@@ -333,7 +367,14 @@ paths:
             (`IDEMPOTENCY_CONFLICT`), or an identical replay found the original
             transfer `UNKNOWN` or stale `IN_PROGRESS` and reconciliation is
             required first (`RECONCILIATION_REQUIRED`). Keep the original key
-            and resolve the original transfer before retrying.
+            and resolve the original transfer before retrying. Or another
+            request, such as a resolve, changed the transfer while this one ran
+            (`CONCURRENT_MODIFICATION`): the payment may have been made. Retry the
+            identical request only with the original key in the same simulation run.
+            If the active run has changed, verify the original outcome before
+            submitting another payment. Or the run in `FinSim-Simulation-Run` is not
+            the active one (`SIMULATION_RUN_ENDED`), or a lifecycle transition is in
+            progress (`SIMULATION_BUSY`): this request changed and sent nothing.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -353,6 +394,7 @@ paths:
           required: true
           schema: { type: string }
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/ExpectedSimulationRun"
       requestBody:
         required: true
         content:
@@ -377,7 +419,21 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          $ref: "#/components/responses/IdempotencyConflict"
+          description: >-
+            The Idempotency-Key was used with a different request body
+            (`IDEMPOTENCY_CONFLICT`), or an identical replay found the original
+            withdrawal `UNKNOWN` and it must be resolved first
+            (`RECONCILIATION_REQUIRED`). Or another request, such as a resolve,
+            changed the withdrawal while this one ran (`CONCURRENT_MODIFICATION`):
+            cash may have been dispensed. Retry the identical request only with the
+            original key in the same simulation run. If the active run has changed,
+            verify the original outcome before submitting another withdrawal. Or the
+            run in `FinSim-Simulation-Run` is not the active one
+            (`SIMULATION_RUN_ENDED`), or a lifecycle transition is in progress
+            (`SIMULATION_BUSY`): this request changed and sent nothing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /api/v1/atm/withdrawals/{transactionId}:
     get:
@@ -428,7 +484,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Conflicting physical dispense outcome reported (ATM_CONFLICTING_OUTCOME).
+          description: >-
+            Conflicting physical dispense outcome reported (`ATM_CONFLICTING_OUTCOME`), or
+            another request changed the withdrawal while this one ran
+            (`CONCURRENT_MODIFICATION`): retrieve the withdrawal before sending the
+            confirmation again.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -441,9 +501,10 @@ paths:
       description: >-
         Returns a page of transfer summaries ordered by creation time and identifier descending. Defaults to the
         active simulation run. Pages are cut by offset, so a transfer added or removed above a page between two
-        requests moves its rows, and a client that reads several pages can see a transfer twice or miss one. To
-        notice that, start each later page on the last row of the page before (advance `offset` by `limit - 1`)
-        and check that its first transfer is still that one. If it is not, start again from `offset=0`.
+        requests moves its rows, and a client that reads several pages can see a transfer twice or miss one.
+        For `limit > 1`, advance `offset` by `limit - 1` and compare the first transfer ID with the previous
+        page's last ID. Restart from `offset=0` on a mismatch. For `limit=1`, advance by one without overlap.
+        A matching boundary does not guarantee a consistent snapshot across requests.
       parameters:
         - { name: networkId, in: query, schema: { type: string }, description: Filter by network. }
         - { name: state, in: query, schema: { $ref: "#/components/schemas/TransferState" }, description: Filter by state. }
@@ -511,8 +572,9 @@ paths:
       description: |
         Valid while the transfer is `UNKNOWN`, or while it is stale `IN_PROGRESS` past
         `finsim.transfer.stale-in-progress-after` (default `PT30S`), which this call claims
-        for reconciliation. A fresh `IN_PROGRESS` transfer is rejected with `409` as too
-        early to reclaim. If the transfer already reached a terminal state, that existing
+        for reconciliation. A fresh `IN_PROGRESS` transfer, or one with a call to a
+        participant under way, is rejected with `409` as too early to reclaim. An `UNKNOWN`
+        transfer with such a call is returned unchanged. If the transfer already reached a terminal state, that existing
         result is returned. Inspect the returned state: resolution can leave the transfer
         `UNKNOWN` when participants cannot be reached, in which case call `resolve` again
         later. Retrying the transfer itself is blocked until this succeeds.
@@ -530,7 +592,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Transfer is not in a resolvable state (including a fresh `IN_PROGRESS` transfer that is too early to reclaim), or a concurrent state modification occurred.
+          description: Transfer is not in a resolvable state (including an `IN_PROGRESS` transfer that is too early to reclaim), or another request changed it while this one ran (`CONCURRENT_MODIFICATION`). Retrieve the transfer before calling `resolve` again.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -882,6 +944,7 @@ paths:
         Funds of a payment or withdrawal that is still in progress or `UNKNOWN` are not available. Resolve it first.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/ExpectedSimulationRun"
       requestBody:
         required: true
         content:
@@ -908,7 +971,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Key conflict or simulation busy.
+          description: Key conflict, simulation busy, or the run in `FinSim-Simulation-Run` is not active (`SIMULATION_RUN_ENDED`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -927,21 +990,40 @@ paths:
     get:
       tags: [Network API]
       operationId: getAuthorization
-      summary: Read a card authorization in the active run.
-      description: Returns the reserved amount, expiration and links to completed captures.
+      summary: Read a card authorization, also of an ended run.
+      description: |
+        Returns the reserved amount, expiration and links to completed captures.
+
+        An authorization of an ended run stays readable as it was when the run ended. Its
+        `simulationRunId` differs from `activeRunId` of `/api/v1/simulations/status` then: it holds
+        no money in the active run, and capture and void answer `409 SIMULATION_RUN_ENDED`. An
+        authorization that a snapshot restored has the same ID in several runs, and capture and void
+        work on the copy of the active run only. Without `simulationRunId` the active run comes
+        first, then the newest. With it only that run is read. `404` means that no run, or not the
+        one asked for, has the authorization.
       parameters:
         - name: authorizationId
           in: path
           required: true
           schema: { type: string }
+        - name: simulationRunId
+          in: query
+          required: false
+          description: Read the authorization as it is in this run, and its captures there.
+          schema: { type: string, minLength: 1, maxLength: 64 }
       responses:
         "200":
           description: Authorization state and settled capture links.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Authorization" }
+        "400":
+          description: "`simulationRunId` is empty, blank or longer than 64 characters (`INVALID_REQUEST`)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "404":
-          description: Authorization was not found in this run.
+          description: No run, or not the requested one, has this authorization.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -953,12 +1035,14 @@ paths:
       summary: Capture all or part of the remaining card hold.
       description: |
         Defaults to capturing the remaining hold. With finalCapture enabled, the uncaptured remainder is released. A rejected or UNKNOWN transfer preserves the hold. Resolve an UNKNOWN capture using its transfer ID and the transfer resolve endpoint.
+        With a restored snapshot the active run can have a copy of a hold under the same ID. This works only on the active copy; `FinSim-Simulation-Run` refuses a request that was meant for the hold of an ended run.
       parameters:
         - name: authorizationId
           in: path
           required: true
           schema: { type: string }
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/ExpectedSimulationRun"
       requestBody:
         required: false
         content:
@@ -976,12 +1060,12 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
-          description: Authorization was not found in this run.
+          description: No run has this authorization.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Key conflict, terminal or expired authorization, unresolved capture, or simulation busy.
+          description: Key conflict, terminal or expired authorization, unresolved capture, simulation busy, or the authorization belongs to an ended run or `FinSim-Simulation-Run` names one (`SIMULATION_RUN_ENDED`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1003,12 +1087,14 @@ paths:
       summary: Release the uncaptured card hold.
       description: |
         Earlier settled captures remain in place. A pending capture must be reconciled before voiding.
+        With a restored snapshot the active run can have a copy of a hold under the same ID. This works only on the active copy; `FinSim-Simulation-Run` refuses a request that was meant for the hold of an ended run.
       parameters:
         - name: authorizationId
           in: path
           required: true
           schema: { type: string }
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/ExpectedSimulationRun"
       responses:
         "200":
           description: Authorization voided or original void replayed.
@@ -1021,12 +1107,12 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
-          description: Authorization was not found in this run.
+          description: No run has this authorization.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Key conflict, terminal or expired authorization, unresolved capture, or simulation busy.
+          description: Key conflict, terminal or expired authorization, unresolved capture, simulation busy, or the authorization belongs to an ended run or `FinSim-Simulation-Run` names one (`SIMULATION_RUN_ENDED`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1090,6 +1176,23 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
 
   /api/v1/simulations/snapshots:
+    get:
+      tags: [Simulation Control]
+      operationId: listSimulationSnapshots
+      summary: List simulation snapshots that were not retired.
+      description: |
+        Every snapshot that this JVM boot can restore (`restorable: true`), then those of earlier
+        boots, which no boot can restore any more. Each part is ordered newest first. The list has
+        at most `finsim.simulation.max-snapshots` entries, so the oldest ones of earlier boots can
+        be missing. Snapshots of this boot are never left out.
+      responses:
+        "200":
+          description: The snapshots, without their captured state.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SimulationSnapshotSummary" }
     post:
       tags: [Simulation Control]
       operationId: captureSimulationSnapshot
@@ -1098,8 +1201,11 @@ paths:
         Captures active virtual clock state (boot-scoped in memory), persisted active fault rules,
         per-rule PRNG state, and ledger account balances under exclusive quiescence into
         `simulation_snapshots`. Virtual-clock scheduled callbacks remain boot-scoped and can only
-        be restored within the same JVM `bootId` (ADR 0005 D5). Blocked with 403
-        `SIMULATION_CONTROL_DISABLED` when `finsim.simulation.control-enabled=false`.
+        be restored within the same JVM `bootId` (ADR 0005 D5). The server holds at most
+        `finsim.simulation.max-snapshots` of them. At that limit a capture is refused with 409
+        `SNAPSHOT_LIMIT_REACHED` and changes nothing. No snapshot is dropped to make room: retire
+        one first. Blocked with 403 `SIMULATION_CONTROL_DISABLED` when
+        `finsim.simulation.control-enabled=false`.
       requestBody:
         required: true
         content:
@@ -1119,12 +1225,39 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Cannot capture a snapshot during a lifecycle or work-quiescence conflict (`SIMULATION_BUSY`) or with an unsettled card capture (`RECONCILIATION_REQUIRED`).
+          description: Cannot capture a snapshot during a lifecycle or work-quiescence conflict (`SIMULATION_BUSY`), with an unsettled card capture (`RECONCILIATION_REQUIRED`), or while the server holds as many snapshots as it may (`SNAPSHOT_LIMIT_REACHED`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "500":
           description: Simulation is in `FAILED_RESTORE` state; reset required (`SIMULATION_RESTORE_FAILED`), or the snapshot could not be captured (`INTERNAL_ERROR`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/v1/simulations/snapshots/{snapshotId}:
+    delete:
+      tags: [Simulation Control]
+      operationId: retireSimulationSnapshot
+      summary: Retire a simulation snapshot.
+      description: |
+        Releases the snapshot's in-memory clock image and its place under
+        `finsim.simulation.max-snapshots`. Its database record stays as history, and no run, journal
+        entry or trace changes. It can never be restored again (410 `SNAPSHOT_RETIRED`). Retiring it
+        again changes nothing and also returns 204. Blocked with 403 `SIMULATION_CONTROL_DISABLED`
+        when `finsim.simulation.control-enabled=false`.
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      responses:
+        "204":
+          description: The snapshot is retired.
+        "403":
+          description: Mutating simulation controls are disabled in this environment (`SIMULATION_CONTROL_DISABLED`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Snapshot ID was not found (`SNAPSHOT_NOT_FOUND`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1163,6 +1296,11 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
           description: Another lifecycle transition is in progress (`SIMULATION_BUSY`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "410":
+          description: The snapshot was retired (`SNAPSHOT_RETIRED`). The active run is unchanged.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1224,8 +1362,8 @@ paths:
       description: |
         Read-only view of the last active run ID (`activeRunId`), `lifecycleStatus` (`ACTIVE`,
         `RESTORE_PENDING`, or `FAILED_RESTORE`), process `bootId`, current `virtualNow`, active
-        in-flight permit count, draining state, and whether mutating simulation controls are
-        enabled (`controlEnabled`).
+        in-flight permit count, draining state, whether mutating simulation controls are
+        enabled (`controlEnabled`), and how many snapshots the server holds (`snapshots`).
         Note: `POST /api/v1/simulations/reset` and restore return `simulationRunId` for the
         target transition run, while `GET /api/v1/simulations/status` returns `activeRunId`
         (keeping the last active run until activation finishes; see `docs/architecture/simulation-lifecycle.md`).
@@ -1243,8 +1381,19 @@ paths:
                 inFlightOperations: 0
                 draining: false
                 controlEnabled: true
+                snapshots: { retained: 2, limit: 100, oldestCreatedAt: "2026-12-30T09:15:00Z" }
 
 components:
+  headers:
+    StoreId:
+      description: |
+        Names the store that holds this institution's payment legs or an ATM's dispenses, the same on
+        every reply. It is kept over a restart on the same data, and is new for a store that was
+        created, wiped, replaced or restored from an older backup. Instances that share a store send
+        the same ID. FinSim takes a missing leg or dispense for never received only in the store that
+        it knew before the debit. A repeated header, a comma or another invalid value counts as no ID.
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 64, pattern: "^[!-+\\--~]+$" }
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
@@ -1252,6 +1401,17 @@ components:
       required: true
       description: Client-chosen unique key. Same key and same body returns the original response; same key and different body returns 409.
       schema: { type: string, minLength: 8, maxLength: 128 }
+    ExpectedSimulationRun:
+      name: FinSim-Simulation-Run
+      in: header
+      required: false
+      description: |
+        Execute the request only in this simulation run. If another run is active, the answer is
+        `409 SIMULATION_RUN_ENDED`, and nothing was changed or sent to a participant. An empty, blank
+        or longer value is refused with `400 INVALID_REQUEST`. Without the header the request goes to
+        whichever run is active, where a key of an earlier run is new. To retry safely across a reset,
+        a restore or a restart, keep the run ID together with the `Idempotency-Key` and send both again.
+      schema: { type: string, minLength: 1, maxLength: 64 }
     TransactionId:
       name: transactionId
       in: path
@@ -1802,6 +1962,10 @@ components:
       properties:
         authorizationId: { type: string }
         networkId: { type: string }
+        simulationRunId:
+          type: string
+          description: The simulation run the hold belongs to. Older servers omit it.
+          examples: [run-ef567890]
         from: { $ref: "#/components/schemas/AccountRef" }
         to: { $ref: "#/components/schemas/AccountRef" }
         currency: { type: string, pattern: '^[A-Z]{3}$' }
@@ -1831,12 +1995,21 @@ components:
             Machine-readable API error code for an HTTP 4xx/5xx response. A transfer that is
             rejected during orchestration is not an Error: it is returned as a Transfer with
             state REJECTED and a reasonCode.
-          examples: [INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, IDEMPOTENCY_CONFLICT, RECONCILIATION_REQUIRED, TRANSFER_NOT_RESOLVABLE, NOT_FOUND, ACCOUNT_NOT_FOUND, NETWORK_NOT_FOUND, INVALID_INSTITUTION, INSTITUTION_NOT_FOUND, INSTITUTION_ALREADY_EXISTS, NETWORK_ALREADY_EXISTS, NOT_A_MEMBER, INSTITUTION_SUSPENDED, ADMIN_DISABLED, CAPABILITY_NOT_SUPPORTED, SIMULATION_CONTROL_DISABLED, SIMULATION_BUSY, SNAPSHOT_NOT_FOUND, SNAPSHOT_INCOMPATIBLE, SNAPSHOT_INTEGRITY_FAILED, SIMULATION_RESTORE_FAILED, INTERNAL_ERROR, AUTHORIZATION_ALREADY_TERMINAL, AUTHORIZATION_EXPIRED, OVER_CAPTURE_NOT_ALLOWED, INSUFFICIENT_AVAILABLE_BALANCE]
+          examples: [INVALID_REQUEST, MISSING_IDEMPOTENCY_KEY, IDEMPOTENCY_CONFLICT, CONCURRENT_MODIFICATION, RECONCILIATION_REQUIRED, TRANSFER_NOT_RESOLVABLE, NOT_FOUND, ACCOUNT_NOT_FOUND, NETWORK_NOT_FOUND, INVALID_INSTITUTION, INSTITUTION_NOT_FOUND, INSTITUTION_ALREADY_EXISTS, NETWORK_ALREADY_EXISTS, NOT_A_MEMBER, INSTITUTION_SUSPENDED, ADMIN_DISABLED, CAPABILITY_NOT_SUPPORTED, SIMULATION_CONTROL_DISABLED, SIMULATION_BUSY, SIMULATION_RUN_ENDED, SNAPSHOT_NOT_FOUND, SNAPSHOT_LIMIT_REACHED, SNAPSHOT_RETIRED, SNAPSHOT_INCOMPATIBLE, SNAPSHOT_INTEGRITY_FAILED, SIMULATION_RESTORE_FAILED, INTERNAL_ERROR, AUTHORIZATION_ALREADY_TERMINAL, AUTHORIZATION_EXPIRED, OVER_CAPTURE_NOT_ALLOWED, INSUFFICIENT_AVAILABLE_BALANCE]
         message: { type: string }
         stage: { type: [string, "null"] }
         emittedBy: { type: [string, "null"], enum: [FINSIM, SOURCE, DESTINATION, null] }
         traceId: { type: [string, "null"] }
         transferId: { type: string, description: Capture transfer requiring reconciliation. }
+        runEndedBy:
+          type: string
+          enum: [RESET, SNAPSHOT_RESTORE, RECOVERY]
+          description: |
+            Only with `SIMULATION_RUN_ENDED`: what ended the run that the request named. After `RESET`
+            and `SNAPSHOT_RESTORE` somebody closed the run on purpose. `RECOVERY` means that the server
+            started again or does not know the run: an earlier attempt may have moved money, so verify
+            its outcome before sending a new request.
+        activeRunId: { type: string, description: Only with `SIMULATION_RUN_ENDED`. The run that is active now. }
 
     NetworkDirectory:
       type: object
@@ -1912,7 +2085,7 @@ components:
 
     SimulationSnapshotSummary:
       type: object
-      required: [snapshotId, name, sourceRunId, bootId, virtualTimestamp, createdAt, checksumSha256]
+      required: [snapshotId, name, sourceRunId, bootId, virtualTimestamp, createdAt, checksumSha256, restorable]
       properties:
         snapshotId: { type: string, examples: [snap-1234abcd] }
         name: { type: string, examples: [post-bank-a-deposit-baseline] }
@@ -1922,6 +2095,11 @@ components:
         virtualTimestamp: { type: string, format: date-time }
         createdAt: { type: string, format: date-time }
         checksumSha256: { type: string }
+        restorable:
+          type: boolean
+          description: |
+            Whether this server process holds the snapshot's clock image, without which it cannot be
+            restored. False for every snapshot of an earlier boot.
 
     SimulationTransitionResponse:
       type: object
@@ -1935,7 +2113,7 @@ components:
 
     SimulationStatusResponse:
       type: object
-      required: [activeRunId, lifecycleStatus, bootId, virtualNow, inFlightOperations, draining, controlEnabled]
+      required: [activeRunId, lifecycleStatus, bootId, virtualNow, inFlightOperations, draining, controlEnabled, snapshots]
       properties:
         activeRunId: { type: string }
         lifecycleStatus: { $ref: "#/components/schemas/SimulationLifecycleStatus" }
@@ -1944,4 +2122,18 @@ components:
         inFlightOperations: { type: integer, minimum: 0 }
         draining: { type: boolean }
         controlEnabled: { type: boolean }
+        snapshots:
+          type: object
+          description: The snapshots that this server process holds and can restore.
+          required: [retained, limit, oldestCreatedAt]
+          properties:
+            retained: { type: integer, minimum: 0 }
+            limit:
+              type: integer
+              minimum: 1
+              description: "`finsim.simulation.max-snapshots`. At this number a capture is refused."
+            oldestCreatedAt:
+              type: [string, "null"]
+              format: date-time
+              description: Wall-clock time of the oldest capture held, or null without one.
 

@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /** HTTP-only verification of a participant's public finsim/v1 contract. */
 final class ParticipantVerifier {
@@ -19,6 +20,11 @@ final class ParticipantVerifier {
   record Result(String target, boolean passed, long durationMs, List<Phase> phases) {}
 
   private record Reply(int status, Map<String, Object> body, String raw) {}
+
+  private static final String STORE_ID_HEADER = "FinSim-Store-Id";
+
+  /** The values that the contract allows: visible ASCII without a comma. */
+  private static final Pattern STORE_ID = Pattern.compile("[!-+\\--~]{1,64}");
 
   private final String base;
   private final Duration timeout;
@@ -32,12 +38,18 @@ final class ParticipantVerifier {
   private String creditId;
   private String rejectedId;
   private Map<String, Object> debitResult;
+  private List<String> storeId;
 
   ParticipantVerifier(String base, int timeoutMs, boolean verbose) {
     this.base = base.replaceAll("/+$", "");
     this.timeout = Duration.ofMillis(timeoutMs);
     this.verbose = verbose;
-    this.client = HttpClient.newBuilder().connectTimeout(timeout).build();
+    // HTTP/1.1 as FinSim itself: the default asks for HTTP/2, and uvicorn then drops the body.
+    this.client =
+        HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(timeout)
+            .build();
   }
 
   static boolean validUrl(String value) {
@@ -237,6 +249,7 @@ final class ParticipantVerifier {
       }
       HttpResponse<String> response =
           client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+      storeId(method + " " + endpoint, response.headers().allValues(STORE_ID_HEADER));
       String contentType = response.headers().firstValue("Content-Type").orElse("").trim();
       String normalizedContentType = contentType.toLowerCase(java.util.Locale.ROOT);
       if (!(normalizedContentType.equals("application/json")
@@ -278,6 +291,28 @@ final class ParticipantVerifier {
       fail(method + " " + endpoint + ": interrupted while waiting for response.");
     }
     return null;
+  }
+
+  /** The store ID is optional: a participant sends the same one on every reply, or none at all. */
+  private void storeId(String request, List<String> sent) {
+    if (sent.size() > 1 || !sent.stream().allMatch(id -> STORE_ID.matcher(id).matches()))
+      fail(
+          request
+              + ": "
+              + STORE_ID_HEADER
+              + " must be sent once, as 1 to 64 visible ASCII characters without a comma, actual="
+              + sent);
+    else if (storeId == null) storeId = sent;
+    else if (!storeId.equals(sent))
+      fail(
+          request
+              + ": "
+              + STORE_ID_HEADER
+              + " must be the same on every reply; an earlier reply had "
+              + (storeId.isEmpty() ? "none" : storeId.getFirst())
+              + ", this one has "
+              + (sent.isEmpty() ? "none" : sent.getFirst())
+              + ". Keep the ID together with the store.");
   }
 
   private void check(Reply r, int expected, String name, String hint) {

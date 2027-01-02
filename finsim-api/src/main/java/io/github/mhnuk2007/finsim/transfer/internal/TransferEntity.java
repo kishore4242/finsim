@@ -93,6 +93,12 @@ public class TransferEntity {
   @Column(name = "settles_authorization_hold", nullable = false)
   private boolean settlesAuthorizationHold;
 
+  @Column(name = "source_store_id", updatable = false, length = 64)
+  private String sourceStoreId;
+
+  @Column(name = "destination_store_id", updatable = false, length = 64)
+  private String destinationStoreId;
+
   @Version
   @Column(name = "version", nullable = false)
   private Long version;
@@ -133,6 +139,8 @@ public class TransferEntity {
     entity.pendingAction = transfer.getPendingAction();
     entity.needsManualReview = transfer.isNeedsManualReview();
     entity.provenance = transfer.getProvenance().name();
+    entity.sourceStoreId = transfer.getSourceStoreId();
+    entity.destinationStoreId = transfer.getDestinationStoreId();
     entity.version = null; // null signals a new entity to Spring Data JPA / Hibernate
     entity.createdAt = transfer.getCreatedAt();
     entity.updatedAt = transfer.getUpdatedAt();
@@ -193,6 +201,7 @@ public class TransferEntity {
             updatedAt,
             version != null ? version : 0L);
     transfer.recordSimulationRunId(simulationRunId);
+    transfer.recordStoreIds(sourceStoreId, destinationStoreId);
     if (settlesAuthorizationHold) {
       transfer.useAuthorizationHoldSettlement();
     }

@@ -36,6 +36,8 @@ For a completed ordinary transfer require one settlement effect with platform de
 | FC-005b Reversal refused | UNKNOWN / REVERSE_DEBIT | Set needsManualReview. Preserve original debit and investigate. Never claim recovery | 900/500, 1/0/0 while blocked | W |
 | FC-006a Inconclusive status | Debit or credit query unavailable, or credit ACCEPTED | Keep UNKNOWN and corresponding pending action. Repeated resolution without decisive evidence sends no new financial leg | Same as pre-query observation | B, W |
 | FC-006b Competing resolvers | Two resolvers target the same uncertain transfer | Serialize recovery. After both legs are proven, repeat resolve and current-state reads | 900/600, 1/1/0 for successful branch | W, B |
+| FC-006c Replaced store | A bank applied a leg, lost the reply and got a new store ID. The leg is now missing | Keep UNKNOWN and the pending action. Set needsManualReview. Send nothing. Resolve once the original store is back | Same as pre-query observation | B, W |
+| FC-006d Ended run without store IDs | A bank without store IDs applied a leg and lost the reply. The run ended, and the leg is now missing | Keep UNKNOWN and the pending action. Set needsManualReview. Send nothing | Same as pre-query observation | B |
 
 A participant's authoritative missing-leg result is distinct from an unavailable status service. Apply ADR 0001 only to the matching leg and state. For a pending reversal reported absent, retry only the original reversal identity. While unresolved, a blocked transfer retry must not dispatch a new payment.
 
@@ -53,12 +55,17 @@ Each row inherits section 1. Use the named suite fixture where amounts differ fr
 | FC-009d | Race a hold with a payment or ATM debit after admission and before the participant applies it. Repeat with a lost reply and a stop after dispatch | Refuse the hold that needs the debit's funds, in both orders. One applied debit, one journal effect, equal participant and ledger balances after recovery | Q |
 | FC-009c | Destination rejects capture after source debit | Verify reversal, no successful capture posting and original hold preserved until eligible release | H |
 | FC-010a | Interrupt after remote credit or during local finalization | Recover original participant identities, fence stale owner, one capture journal and no second applied debit or credit | H. Gap — independently observe effects across a full process kill |
-| FC-010b | Leave stale IN_PROGRESS after settlement journal, race recovery | Healthy owner cannot be reclaimed. One claimant wins stale work. Existing journal is not posted again | S |
+| FC-010b | Leave stale IN_PROGRESS after settlement journal, race recovery | Healthy owner cannot be reclaimed. One claimant wins stale work. Existing journal is not posted again | S covers an existing settlement, and O an original request that goes on during or after recovery. |
 | FC-015a | Snapshot, restore or reset, then reuse a key in a new run | Verify pinned run, restored balances, reservations and deterministic fault outcomes. Original run stays auditable. New run identity is independent | R, M, L |
 | FC-015b | Corrupt checksum, foreign boot or failed restore | Reject incompatible snapshot. Distinguish pre-commit abort from post-commit FAILED_RESTORE. Block financial work in failed state until reset recovery | R |
 | FC-016 | Attempt unbalanced, cross-currency or destructive journal writes | Invalid writes leave no committed changes. Check Java and PostgreSQL enforcement separately. Valid multi-currency entries balance within each currency | L |
 | FC-017 | Run seeded transfers and compare projections with journal replay | Exact per-account and per-currency equivalence, conserved totals and no mutation of original entries | L, M |
 | FC-018 | Request ATM 200, confirm 80 dispensed | One debit 200, one compensating credit 120, net customer debit 80. Verify dispense and compensation stages. Replay sends no additional withdrawal | A |
+| FC-018b | As FC-018, but the dispense reply is lost and the ATM gets a new store ID | UNKNOWN / QUERY_DISPENSE with needsManualReview, no compensation. The confirmation of 80 then posts one compensating credit 120. A replaced bank gets no compensation until its original store is back | B |
+| FC-018c | As FC-018, with a lost dispense reply and a bank without STATUS_QUERY. The bank may have been replaced: its store ID changed, it sends its first ID after the debit, or it has none and the run has ended | UNKNOWN / COMPENSATE_UNFULFILLED with needsManualReview and the confirmed dispense of 80, by the ATM's answer or by confirmation. No compensating credit in repeated resolution, bank balance unchanged. In the active run, or with the same store ID, one compensating credit 120, also if its reply is lost and it is sent again. The bank is never asked for the credit | B |
+| FC-018d | As FC-018c, with an unchanged bank whose health endpoint returns 503 or drops the connection, then answers again | UNKNOWN / COMPENSATE_UNFULFILLED without needsManualReview and no compensating credit while it is down. Afterwards one compensating credit 120 | B |
+| FC-018e | As FC-018, but the bank rejects the compensating credit, at once or during `resolve`, and would accept it later. With and without STATUS_QUERY | UNKNOWN / COMPENSATE_UNFULFILLED with needsManualReview, the bank's reason (AC04, or ROUTING_ERROR from the bank) and the confirmed dispense of 80 in repeated resolution. One compensating credit sent, none applied | B |
+| FC-018f | As FC-018c, but the bank had no store ID and now sends an invalid, empty or repeated one | UNKNOWN / COMPENSATE_UNFULFILLED with needsManualReview and no compensating credit while it does. Without the header again, one compensating credit 120 | B |
 | FC-019 | Lose dispense reply or compensation reply | QUERY_DISPENSE must not redispatch cash. Confirm actual dispense before compensation. For COMPENSATE_UNFULFILLED recover original credit. Escalate conflicting evidence | A |
 | FC-020 | Submit invalid currency, malformed money or unsupported precision | Reject invalid request before financial effects. Include 1.0000000000000001 as a precision probe. No silent normalization | W for validation. Gap — demonstrate exact probe across clients |
 
@@ -80,6 +87,8 @@ For FC-025c, break observation at the engine boundary while retaining an indepen
 For FC-026 freeze both legal tuples before execution. In order (winner, source close, A recipient close, B recipient close), allow only (A, 20, 70, 20) or (B, 40, 20, 50), USD. Require one original debit and matching credit on the winner, zero applied effects on the loser, zero reversals and exactly one matching settlement. Verify participant effects and platform deltas by account and operation. Both requests failing, or A winning with 40 remaining, fails even if totals balance. Apply §6 of the proposed [financial evidence report v1, #465](https://github.com/mhnuk2007/finsim/blob/264e6930fbe4656ba727413e81b1df7ca569a52a/docs/testing/financial-evidence-report.md) with `SHARED_ACCOUNT_SINGLE_WINNER` revision 1 and independent recipient and journal checks.
 
 These cases exercise distinct operations. Keep FC-007b for simultaneous admission of one command. For commerce stale ownership and delayed requests after an absent lookup, reuse [ADR 0012](https://github.com/mhnuk2007/finsim/pull/461) CM-017–020, CM-024 and CM-041 with [ADR 0010](https://github.com/mhnuk2007/finsim/pull/459) §4. A coordinated pause does not prove process death.
+
+**Regression outside the baseline cases ([#585](https://github.com/mhnuk2007/finsim/issues/585)).** `ExecutionOwnershipTests` (O) covers it with participant doubles and a stale threshold of zero. To repeat it on a running stack, pause the original request before settlement or ATM dispatch. Let recovery finish, record the journal, balances and dispense calls, then resume the original request. Assert no additional settlement or cash dispatch after compensation. Repeat the original keyed request in the same run and check again. The replay checks in [#583](https://github.com/mhnuk2007/finsim/pull/583) alone cannot detect effects that happened before replay.
 
 ## 4. Proposed M3 extensions
 
@@ -131,6 +140,7 @@ From the repository root use JDK 21 and a working Docker environment for Postgre
   --tests '*.HoldProtectionIntegrationTests' \
   --tests '*.HoldAdmissionIntegrationTests' \
   --tests '*.StaleInProgressRecoveryIntegrationTests' \
+  --tests '*.ExecutionOwnershipTests' \
   --tests '*.DoubleEntryLedgerIntegrationTests' \
   --tests '*.SimulationLifecyclePersistenceIntegrationTests' \
   --tests '*.SimulationMultiRunScenarioIntegrationTests' \
@@ -173,6 +183,7 @@ These methods are entry points into the suites at the reviewed revision. Read th
 | P | [HoldProtectionIntegrationTests](../../finsim-api/src/test/java/io/github/mhnuk2007/finsim/HoldProtectionIntegrationTests.java) | `protectsHoldsFromOrdinaryDebits` |
 | Q | [HoldAdmissionIntegrationTests](../../finsim-api/src/test/java/io/github/mhnuk2007/finsim/HoldAdmissionIntegrationTests.java) | `admittedDebitKeepsItsFunds`, `lostAnswerKeepsTheFunds`, `stopAfterDispatchKeepsTheFunds` |
 | S | [StaleInProgressRecoveryIntegrationTests](../../finsim-api/src/test/java/io/github/mhnuk2007/finsim/StaleInProgressRecoveryIntegrationTests.java) | `concurrentClaimAllowsOnlyOneWinner`, `recoversStaleInProgressAfterSettleJournalWithoutDuplicatePostings` |
+| O | [ExecutionOwnershipTests](../../finsim-api/src/test/java/io/github/mhnuk2007/finsim/ExecutionOwnershipTests.java) | `overtakenBeforeTheCall`, `callOnItsWayIsNotOvertaken`, `failedSaveOfAWithdrawalPostsNothing` |
 | L | [DoubleEntryLedgerIntegrationTests](../../finsim-api/src/test/java/io/github/mhnuk2007/finsim/DoubleEntryLedgerIntegrationTests.java) | `databaseConstraintTriggerRejectsRawSqlUnbalancedEntry`, `thousandRandomizedTransfersPassAuditEquivalence` |
 | R | [SimulationLifecyclePersistenceIntegrationTests](../../finsim-api/src/test/java/io/github/mhnuk2007/finsim/SimulationLifecyclePersistenceIntegrationTests.java) | `captureAndRestoreReproducesDeterministicStateAndIsolatesIdempotencyKeys`, `preCommitAbortVsPostCommitFailedRestoreAndResetRecovery` |
 | M | [SimulationMultiRunScenarioIntegrationTests](../../finsim-api/src/test/java/io/github/mhnuk2007/finsim/SimulationMultiRunScenarioIntegrationTests.java) | `fiftyConsecutiveRandomizedScenariosMaintainIsolationAndBalances`, `equivalentSeedsFromRestoredSnapshotProduceIdenticalOutcomes` |

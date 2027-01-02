@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 from fastapi import FastAPI, Header, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -102,6 +103,8 @@ class LegRecord:
 
 class Bank:
     def __init__(self) -> None:
+        # The store lives in memory, so each start is a new one with a new ID.
+        self.store_id = str(uuid4())
         self._balances = {
             "ACC-1": Decimal("500.00"),
             "ACC-2": Decimal("100.00"),
@@ -261,6 +264,14 @@ async def require_json_for_payment(request: Request, call_next):
                 "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json.", 415
             )
     return await call_next(request)
+
+
+# Added last, so that it also covers the replies of the middleware above.
+@app.middleware("http")
+async def name_the_store(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["FinSim-Store-Id"] = bank.store_id
+    return response
 
 
 @app.exception_handler(RequestValidationError)

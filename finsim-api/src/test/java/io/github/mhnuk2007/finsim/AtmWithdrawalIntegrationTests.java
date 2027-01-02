@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -25,6 +26,7 @@ import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.AtmDispens
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.LegResponsePayload;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.PaymentCallOutcome;
 import io.github.mhnuk2007.finsim.transfer.internal.TransferPersistenceHelper;
+import io.github.mhnuk2007.finsim.transfer.internal.TransferTraceRecorder;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -37,6 +39,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -49,6 +53,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import(TestcontainersConfiguration.class)
@@ -58,6 +63,7 @@ class AtmWithdrawalIntegrationTests {
   int port;
 
   @MockitoBean ParticipantClient participantClient;
+  @MockitoSpyBean TransferTraceRecorder recorder;
   @Autowired FaultService faultService;
   @Autowired JdbcTemplate jdbc;
   @Autowired SimulationLifecycleService lifecycle;
@@ -576,6 +582,96 @@ class AtmWithdrawalIntegrationTests {
         .thenReturn(Optional.empty());
     HttpResponse<String> resolved2 = postResolve(txId2);
     assertThat(JsonPath.<String>read(resolved2.body(), "$.state")).isEqualTo("COMPLETED");
+  }
+
+  @Test
+  @DisplayName(
+      "Issue #582: a withdrawal that /resolve takes over while it runs returns 409 CONCURRENT_MODIFICATION and moves nothing twice")
+  void withdrawalChangedByAnotherRequestHasItsOwnErrorCode() throws Exception {
+    when(participantClient.applyLeg(eq("http://localhost:9001"), any(), any()))
+        .thenReturn(PaymentCallOutcome.completed("ack-582"));
+    when(participantClient.queryLegStatus(eq("http://localhost:9001"), any(), eq("DEBIT")))
+        .thenAnswer(
+            call ->
+                Optional.of(
+                    new LegResponsePayload(
+                        call.getArgument(1), "DEBIT", "COMPLETED", null, "ack-582", "SYNTHETIC")));
+    when(participantClient.queryAtmDispenseStatus(eq("http://localhost:9005"), any()))
+        .thenAnswer(call -> Optional.of(paidOut80Of200(call.getArgument(1))));
+    var resolved = new AtomicReference<Map<String, Object>>();
+    var txId = new AtomicReference<String>();
+    when(participantClient.dispenseCash(eq("http://localhost:9005"), any(), any()))
+        .thenAnswer(
+            call ->
+                AtmCallOutcome.completed(
+                    paidOut80Of200(
+                        call.<ParticipantClient.AtmDispenseRequestPayload>getArgument(2)
+                            .transactionId())));
+    // The ATM has paid out $80 of $200. Before its answer is saved, another client resolves the
+    // withdrawal as stale, which posts the one compensating credit.
+    doAnswer(
+            recorded -> {
+              String id = recorded.getArgument(0);
+              txId.set(id);
+              // In another thread, since the recorder is called in a transaction.
+              CompletableFuture.runAsync(
+                      () ->
+                          jdbc.update(
+                              "update transfers set updated_at = updated_at - interval '1 hour' where id = ?",
+                              id))
+                  .join();
+              assertThat(JsonPath.<String>read(postResolve(id).body(), "$.state"))
+                  .isEqualTo("COMPLETED");
+              resolved.set(financialEffects(id));
+              return recorded.callRealMethod();
+            })
+        .when(recorder)
+        .recordOutboundCall(any(), eq("atm_dispense"), any(), any(), any(), any(), any());
+
+    String key = randomKey();
+    HttpResponse<String> first = postWithdrawal(key, "atm-01", "200.00");
+    assertThat(first.statusCode()).isEqualTo(409);
+    assertThat(JsonPath.<String>read(first.body(), "$.code")).isEqualTo("CONCURRENT_MODIFICATION");
+
+    String id = txId.get();
+    assertThat(financialEffects(id)).isEqualTo(resolved.get());
+    verify(participantClient, times(1)).applyLeg(any(), eq(id + "-debit"), any());
+    verify(participantClient, times(1)).dispenseCash(any(), any(), any());
+    verify(participantClient, times(1))
+        .applyLeg(
+            any(),
+            eq("finsim:adjustment:" + id + ":reversal"),
+            argThat(p -> "120.00".equals(p.money().amount())));
+    verify(participantClient, times(2)).applyLeg(any(), any(), any());
+    clearInvocations(participantClient);
+
+    HttpResponse<String> withdrawal = getWithdrawal(id);
+    assertThat(withdrawal.statusCode()).isEqualTo(200);
+    assertThat(JsonPath.<String>read(withdrawal.body(), "$.hardwareState"))
+        .isEqualTo("PARTIALLY_DISPENSED");
+    assertThat(JsonPath.<String>read(withdrawal.body(), "$.dispensedAmount"))
+        .isEqualTo("80.00000000");
+
+    HttpResponse<String> replay = postWithdrawal(key, "atm-01", "200.00");
+    assertThat(replay.statusCode()).isEqualTo(200);
+    assertThat(JsonPath.<String>read(replay.body(), "$.transactionId")).isEqualTo(id);
+    assertThat(JsonPath.<String>read(replay.body(), "$.state")).isEqualTo("COMPLETED");
+    verifyNoInteractions(participantClient);
+    assertThat(financialEffects(id)).isEqualTo(resolved.get());
+  }
+
+  private static AtmDispenseResponsePayload paidOut80Of200(String txId) {
+    return new AtmDispenseResponsePayload(
+        "DISPENSE_STATUS_CONFIRMED",
+        "atm-01",
+        txId,
+        "USD",
+        "200.00",
+        "80.00",
+        "120.00",
+        "PARTIALLY_DISPENSED",
+        "ATM_HARDWARE_FAULT",
+        "SYNTHETIC");
   }
 
   @Test

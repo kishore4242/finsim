@@ -95,12 +95,15 @@ export function buildValidatedAdvanceRequest(
   }
 
   if (kind === "advanceBy") {
-    if (parsePositiveIsoDurationMs(trimmed) === null) {
+    // The API takes no weeks (`P2W`), since `Duration.parse` in Java does not.
+    const weeks = /^P(\d+)W$/.exec(trimmed);
+    const advanceBy = weeks ? `P${Number(weeks[1]) * 7}D` : trimmed;
+    if (parsePositiveIsoDurationMs(advanceBy) === null) {
       return {
-        error: "Duration must be a strictly positive ISO-8601 string (e.g. PT30M, PT24H).",
+        error: "Duration must be a strictly positive ISO-8601 string (e.g. PT30M, PT24H, P2W).",
       };
     }
-    return { request: { advanceBy: trimmed } };
+    return { request: { advanceBy } };
   }
 
   const targetMs = Date.parse(trimmed);

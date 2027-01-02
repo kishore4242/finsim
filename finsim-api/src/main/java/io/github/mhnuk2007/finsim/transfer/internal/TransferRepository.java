@@ -42,6 +42,20 @@ public interface TransferRepository extends JpaRepository<TransferEntity, String
   Optional<TransferEntity> findBySimulationRunIdAndIdempotencyKey(
       String simulationRunId, String idempotencyKey);
 
+  /** Reads the whole table: asked at most once for each participant after a start. */
+  @Query(
+      value =
+          """
+          SELECT CASE WHEN from_institution = :institution AND source_store_id IS NOT NULL
+            THEN source_store_id ELSE destination_store_id END
+          FROM transfers
+          WHERE (from_institution = :institution AND source_store_id IS NOT NULL)
+            OR (to_institution = :institution AND destination_store_id IS NOT NULL)
+          ORDER BY created_at DESC LIMIT 1
+          """,
+      nativeQuery = true)
+  Optional<String> findLastStoreId(@Param("institution") String institution);
+
   @Query(
       value =
           "SELECT count(*) FROM transfers WHERE simulation_run_id = :runId"
@@ -93,4 +107,12 @@ public interface TransferRepository extends JpaRepository<TransferEntity, String
       @Param("staleBefore") Instant staleBefore,
       @Param("expectedVersion") Long expectedVersion,
       @Param("now") Instant now);
+
+  /** Changes nothing when another request took the transfer over, which raised its version. */
+  @Modifying(clearAutomatically = true, flushAutomatically = true)
+  @Query(
+      "UPDATE TransferEntity t SET t.updatedAt = :now, t.version = t.version + 1"
+          + " WHERE t.id = :id AND t.version = :version")
+  int renewOwnership(
+      @Param("id") String id, @Param("version") long version, @Param("now") Instant now);
 }

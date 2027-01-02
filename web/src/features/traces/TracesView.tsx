@@ -19,7 +19,7 @@ import { type ResolveScope, resolveMutationKey, useResolving } from "@/features/
 import { useTransferTrace } from "@/features/traces/useTransferTrace";
 import { cn, formatMoney } from "@/lib/utils";
 import { mutationNetworkMode } from "@/lib/mutationNetworkMode";
-import { resolveOutcome } from "@/lib/resolveOutcome";
+import { transferOutcome } from "@/lib/transferOutcome";
 
 interface TracesViewProps {
   mode: ConnectionMode;
@@ -138,7 +138,7 @@ export function TracesView({
         detailRefreshVersion.current += 1;
         setResolveErrorState(null);
         onUpdate(tx);
-        showToast(...resolveOutcome(tx));
+        showToast(...transferOutcome(tx, true));
       } else {
         context?.onLeftResolve?.(tx);
       }

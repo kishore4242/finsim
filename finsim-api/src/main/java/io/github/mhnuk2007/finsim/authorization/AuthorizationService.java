@@ -12,6 +12,7 @@ import io.github.mhnuk2007.finsim.authorization.AuthorizationDtos.CaptureRequest
 import io.github.mhnuk2007.finsim.authorization.internal.AuthorizationRepository;
 import io.github.mhnuk2007.finsim.authorization.internal.AuthorizationRepository.Capture;
 import io.github.mhnuk2007.finsim.authorization.internal.AuthorizationRepository.Event;
+import io.github.mhnuk2007.finsim.authorization.internal.AuthorizationRepository.RunAuthorization;
 import io.github.mhnuk2007.finsim.core.AccountRef;
 import io.github.mhnuk2007.finsim.core.ApiErrorCode;
 import io.github.mhnuk2007.finsim.core.Authorization;
@@ -27,6 +28,7 @@ import io.github.mhnuk2007.finsim.registry.RegistryException;
 import io.github.mhnuk2007.finsim.sim.ScheduledEventHandle;
 import io.github.mhnuk2007.finsim.sim.SimulationCoordinator;
 import io.github.mhnuk2007.finsim.sim.VirtualClock;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SimulationRunEndedException;
 import io.github.mhnuk2007.finsim.simulation.SimulationRunContext;
 import io.github.mhnuk2007.finsim.transfer.AuthorizationCaptureResolution;
 import io.github.mhnuk2007.finsim.transfer.AuthorizationCaptureTransfers;
@@ -100,6 +102,11 @@ public class AuthorizationService implements AuthorizationCaptureResolution {
   }
 
   public AuthorizeResult authorize(String key, AuthorizeRequest request) {
+    return authorize(key, null, request);
+  }
+
+  /** As above, but only in {@code expectedRunId}, unless it is null. */
+  public AuthorizeResult authorize(String key, String expectedRunId, AuthorizeRequest request) {
     requireKey(key);
     if (request == null || request.money() == null) {
       throw error(400, INVALID_REQUEST, "An authorization request and money are required");
@@ -119,7 +126,7 @@ public class AuthorizationService implements AuthorizationCaptureResolution {
     String fingerprint =
         fingerprint("AUTHORIZE", network, from, to, money, ttl, request.expiresAt());
 
-    try (var permit = SimulationRunContext.acquirePermitOrDefault(runContext)) {
+    try (var permit = SimulationRunContext.acquirePermitOrDefault(runContext, expectedRunId)) {
       String runId = permit.simulationRunId();
       Instant now = virtualClock.now();
       AuthorizeResult result;
@@ -156,24 +163,40 @@ public class AuthorizationService implements AuthorizationCaptureResolution {
   }
 
   public AuthorizationResponse get(String id) {
-    String runId = SimulationRunContext.resolveRunId(runContext);
+    String activeRunId = SimulationRunContext.resolveRunId(runContext);
+    return transactions.execute(
+        status -> {
+          RunAuthorization found =
+              repository.findInAnyRun(activeRunId, id).orElseThrow(() -> notFound(id));
+          return response(found.runId(), found.authorization(), null);
+        });
+  }
+
+  public AuthorizationResponse get(String id, String simulationRunId) {
+    String runId = identifier(simulationRunId, "simulationRunId").trim();
     return transactions.execute(
         status -> response(runId, requireAuthorization(runId, id, true), null));
   }
 
   public AuthorizationResponse capture(String id, String key, CaptureRequest request) {
+    return capture(id, key, null, request);
+  }
+
+  /** As above, but only in {@code expectedRunId}, unless it is null. */
+  public AuthorizationResponse capture(
+      String id, String key, String expectedRunId, CaptureRequest request) {
     requireKey(key);
     BigDecimal requested =
         request != null && request.amount() != null ? amount(request.amount()) : null;
     boolean finalCapture = request != null && request.finalCapture();
     String fingerprint = fingerprint("CAPTURE", requested, finalCapture);
-    try (var permit = SimulationRunContext.acquirePermitOrDefault(runContext)) {
+    try (var permit = SimulationRunContext.acquirePermitOrDefault(runContext, expectedRunId)) {
       String runId = permit.simulationRunId();
       Instant now = virtualClock.now();
       CaptureStart start =
           transactions.execute(
               status -> {
-                Authorization auth = requireAuthorization(runId, id, true);
+                Authorization auth = requireInActiveRun(runId, id);
                 Event existing = event(runId, id, key, fingerprint);
                 if (existing != null) {
                   if (existing.response() != null) {
@@ -215,15 +238,20 @@ public class AuthorizationService implements AuthorizationCaptureResolution {
   }
 
   public AuthorizationResponse voidAuthorization(String id, String key) {
+    return voidAuthorization(id, key, null);
+  }
+
+  /** As above, but only in {@code expectedRunId}, unless it is null. */
+  public AuthorizationResponse voidAuthorization(String id, String key, String expectedRunId) {
     requireKey(key);
     String fingerprint = fingerprint("VOID");
-    try (var permit = SimulationRunContext.acquirePermitOrDefault(runContext)) {
+    try (var permit = SimulationRunContext.acquirePermitOrDefault(runContext, expectedRunId)) {
       String runId = permit.simulationRunId();
       Instant now = virtualClock.now();
       AuthorizationResponse result =
           transactions.execute(
               status -> {
-                Authorization auth = requireAuthorization(runId, id, true);
+                Authorization auth = requireInActiveRun(runId, id);
                 Event existing = event(runId, id, key, fingerprint);
                 if (existing != null) {
                   return readResponse(existing.response());
@@ -472,9 +500,17 @@ public class AuthorizationService implements AuthorizationCaptureResolution {
   }
 
   private Authorization requireAuthorization(String runId, String id, boolean lock) {
-    return repository
-        .find(runId, id, lock)
-        .orElseThrow(() -> error(404, NOT_FOUND, "Authorization " + id + " was not found"));
+    return repository.find(runId, id, lock).orElseThrow(() -> notFound(id));
+  }
+
+  /** As above, locked, and a hold that only an ended run has is refused as such. */
+  private Authorization requireInActiveRun(String activeRunId, String id) {
+    RunAuthorization found =
+        repository.findInAnyRun(activeRunId, id).orElseThrow(() -> notFound(id));
+    if (!found.runId().equals(activeRunId)) {
+      throw new SimulationRunEndedException(found.runId(), activeRunId);
+    }
+    return found.authorization();
   }
 
   private void requireNoUnsettled(String runId, String id) {
@@ -539,6 +575,7 @@ public class AuthorizationService implements AuthorizationCaptureResolution {
     return new AuthorizationResponse(
         auth.id(),
         auth.networkId(),
+        runId,
         dto(auth.from()),
         dto(auth.to()),
         auth.money().currency(),
@@ -634,6 +671,10 @@ public class AuthorizationService implements AuthorizationCaptureResolution {
     } catch (JsonProcessingException ex) {
       throw new IllegalStateException("Cannot decode authorization response", ex);
     }
+  }
+
+  private static AuthorizationException notFound(String id) {
+    return error(404, NOT_FOUND, "Authorization " + id + " was not found");
   }
 
   private static AuthorizationException expired() {

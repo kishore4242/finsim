@@ -3,6 +3,7 @@ package io.github.mhnuk2007.finsim.simulation;
 import io.github.mhnuk2007.finsim.core.LedgerInvariants;
 import io.github.mhnuk2007.finsim.sim.SimulationCoordinator;
 import io.github.mhnuk2007.finsim.sim.SimulationCoordinator.WorkPermit;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SimulationRunEndedException;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Objects;
@@ -15,6 +16,11 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class SimulationRunContext {
+
+  /** Optional request header: the only run in which the request may be executed. */
+  public static final String EXPECTED_RUN_HEADER = "FinSim-Simulation-Run";
+
+  private static final int MAX_RUN_ID_LENGTH = 64;
 
   private final SimulationCoordinator coordinator;
   private final ThreadLocal<Deque<String>> scopedRunIds = ThreadLocal.withInitial(ArrayDeque::new);
@@ -54,6 +60,29 @@ public class SimulationRunContext {
   }
 
   /**
+   * As {@link #acquireWorkPermit()}, but only in {@code expectedRunId}. The run of the permit is
+   * compared, not the status: no reset or restore can start another run while the permit is held.
+   *
+   * @param expectedRunId the run the caller names, or null for whichever run is active
+   */
+  public WorkPermit acquireWorkPermit(String expectedRunId) {
+    if (expectedRunId == null) {
+      return acquireWorkPermit();
+    }
+    if (expectedRunId.isBlank() || expectedRunId.length() > MAX_RUN_ID_LENGTH) {
+      throw new IllegalArgumentException(
+          "%s must have 1 to %d characters".formatted(EXPECTED_RUN_HEADER, MAX_RUN_ID_LENGTH));
+    }
+    String expected = expectedRunId.trim();
+    WorkPermit permit = acquireWorkPermit();
+    if (!expected.equals(permit.simulationRunId())) {
+      permit.close();
+      throw new SimulationRunEndedException(expected, permit.simulationRunId());
+    }
+    return permit;
+  }
+
+  /**
    * Executes an action with an explicit {@code simulationRunId} bound on the current thread (used
    * when resolving an existing in-flight or UNKNOWN transaction in its originating run).
    */
@@ -77,6 +106,11 @@ public class SimulationRunContext {
     return coordinator.status().activeRunId();
   }
 
+  /** Whether the run bound to the current thread is not the active one any more. */
+  public boolean inEndedRun() {
+    return !activeRunId().equals(coordinator.status().activeRunId());
+  }
+
   /** Null-safe lookup helper falling back to {@link LedgerInvariants#DEFAULT_SIMULATION_RUN_ID}. */
   public static String resolveRunId(SimulationRunContext context) {
     return context != null ? context.activeRunId() : LedgerInvariants.DEFAULT_SIMULATION_RUN_ID;
@@ -84,8 +118,14 @@ public class SimulationRunContext {
 
   /** Null-safe permit helper for unit tests constructed without {@link SimulationRunContext}. */
   public static WorkPermit acquirePermitOrDefault(SimulationRunContext context) {
+    return acquirePermitOrDefault(context, null);
+  }
+
+  /** As {@link #acquireWorkPermit(String)}; without a context no run is checked. */
+  public static WorkPermit acquirePermitOrDefault(
+      SimulationRunContext context, String expectedRunId) {
     if (context != null) {
-      return context.acquireWorkPermit();
+      return context.acquireWorkPermit(expectedRunId);
     }
     return new WorkPermit() {
       @Override

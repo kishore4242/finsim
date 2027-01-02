@@ -28,7 +28,12 @@ FinSim uses **PostgreSQL 17** exclusively across all environments. There is no H
   - `finsim-registry/src/main/resources/db/migration/V18__add_account_inquiry_capability.sql` expands `chk_registry_institution_capabilities_capability` to allow the optional `ACCOUNT_INQUIRY` capability without modifying existing registrations ([ADR 0009](adr/0009-optional-account-inquiry-capability.md), `#171` Phase 2).
   - `finsim-api/src/main/resources/db/migration/V19__seal_restored_journal_entries.sql` replaces the function of `trg_journal_postings_entry_unsealed`, so that journal entries stay sealed after `pg_restore` into a fresh cluster ([#563](https://github.com/mhnuk2007/finsim/issues/563)).
   - `finsim-api/src/main/resources/db/migration/V20__transfer_pending_debit_index.sql` adds `idx_transfers_pending_debits`, a partial index on the unresolved transfers of each source account ([#564](https://github.com/mhnuk2007/finsim/issues/564)).
-  - Version numbering is globally sequential (`V1`, `V2`, `V3`, `V4`, `V5`, `V6`, `V7`, `V8`, `V9`, `V10`, `V11`, `V12`, `V13`, `V14`, `V15`, `V16`, `V17`, `V18`, `V19`, `V20`, ...) across all modules.
+  - `finsim-api/src/main/resources/db/migration/V21__fault_rule_instance_id.sql` adds `fault_rules.instance_id`, a random value for each row, since a restored rule has the ID of the one it replaces. Reservation and compensation both match `(id, instance_id)`. If the selected row was replaced before reservation, evaluation retries against the current rules ([#99](https://github.com/mhnuk2007/finsim/issues/99)).
+  - `finsim-api/src/main/resources/db/migration/V22__transfer_store_ids.sql` adds `transfers.source_store_id` and `transfers.destination_store_id`, the [store IDs](contract-v1.md#store-id) of both banks, or of the bank and the ATM, before the debit ([#563](https://github.com/mhnuk2007/finsim/issues/563)).
+  - `finsim-api/src/main/resources/db/migration/V23__authorization_id_index.sql` adds `idx_authorizations_id`, since an authorization of an ended run is read by its ID alone ([#563](https://github.com/mhnuk2007/finsim/issues/563)).
+  - `finsim-api/src/main/resources/db/migration/V24__simulation_ended_runs.sql` creates `simulation_ended_runs`, which tells a run that a reset or a restore ended from one that a recovery replaced ([#563](https://github.com/mhnuk2007/finsim/issues/563)).
+  - `finsim-api/src/main/resources/db/migration/V25__simulation_snapshot_retirement.sql` adds `simulation_snapshots.retired_at`, the time a snapshot was retired on request ([#328](https://github.com/mhnuk2007/finsim/issues/328)).
+  - Version numbering is globally sequential (`V1`, `V2`, `V3`, `V4`, `V5`, `V6`, `V7`, `V8`, `V9`, `V10`, `V11`, `V12`, `V13`, `V14`, `V15`, `V16`, `V17`, `V18`, `V19`, `V20`, `V21`, `V22`, `V23`, `V24`, `V25`, ...) across all modules.
 - **Common Audit and Concurrency Columns**: Every persistent entity table maintains:
   - `created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP`
   - `updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP`
@@ -65,6 +70,8 @@ The central aggregate root for payment transfers.
 | `emitted_by` | `VARCHAR(32)` | Nullable | Emitter of rejection (`SOURCE`, `DESTINATION`, `FINSIM`) |
 | `pending_action` | `VARCHAR(32)` | Nullable | Action required to resolve `UNKNOWN` state (`NONE`, `RETRY_CREDIT`, `REVERSE_DEBIT`, `QUERY_DISPENSE`, `COMPENSATE_UNFULFILLED`) |
 | `needs_manual_review` | `BOOLEAN` | `NOT NULL DEFAULT FALSE` | Flag set if resolution / reversal fails and requires intervention |
+| `source_store_id` | `VARCHAR(64)` | Nullable | Last store ID of the source before the debit (`V22`), never changed later. `NULL` if it had sent none, and for older rows |
+| `destination_store_id` | `VARCHAR(64)` | Nullable | Last store ID of the destination before the debit (`V22`), never changed later. `NULL` if it had sent none, and for older rows |
 | `provenance` | `VARCHAR(32)` | `NOT NULL DEFAULT 'SYNTHETIC'` | Safety provenance indicator |
 | `version` | `BIGINT` | `NOT NULL DEFAULT 0` | Optimistic locking version |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT CURRENT_TIMESTAMP` | Record creation timestamp |
@@ -114,6 +121,7 @@ Simulation rules injected dynamically to simulate real-world network anomalies.
 | Column | Type | Constraints | Description |
 |---|---|---|---|
 | `id` | `VARCHAR(64)` | `PRIMARY KEY` | Unique rule identifier |
+| `instance_id` | `UUID` | `NOT NULL DEFAULT gen_random_uuid()` | V21 identity for this row. Each restore creates a fresh value even when the rule ID and registration order are identical. |
 | `registration_order` | `BIGINT` | `NOT NULL` | Ascending evaluation order, with `id` as final tie-breaker |
 | `target_institution` | `VARCHAR(64)` | `NOT NULL` | Target institution slug to intercept |
 | `fault_type` | `VARCHAR(32)` | `NOT NULL` | `DELAY`, `TIMEOUT`, or `DUPLICATE_DELIVERY` |
@@ -217,7 +225,7 @@ Append-only debit/credit posting lines (the sole source of financial truth), pro
 
 ### Card Authorizations (V11)
 
-- `authorizations` stores the cardholder, merchant, state, virtual deadline, and scale-8 monetary amounts for each run. Its composite primary key is `(simulation_run_id, id)`. The runtime serializes monetary transitions with row locks.
+- `authorizations` stores the cardholder, merchant, state, virtual deadline, and scale-8 monetary amounts for each run. Its composite primary key is `(simulation_run_id, id)`, and `idx_authorizations_id` (`V23`) finds one of an ended run by its ID. The runtime serializes monetary transitions with row locks.
 - `authorization_captures` records each attempt's stable transfer ID, amount, outcome, and final-capture flag. A partial unique index allows one unsettled attempt per authorization. Restored holds retain their completed transfer links to historical runs. `V15__capture_settlement_owner.sql` adds `settlement_owner` (`UUID`), `settlement_boot` (`VARCHAR(64)`), and `capture_owner_consistency` (`CHECK` requiring both columns to be either both `NULL` or both non-`NULL` with `outcome IN ('PENDING', 'UNKNOWN')` and a non-`NULL` `idempotency_key`).
 - `authorization_events` stores virtual and wall timestamps, request fingerprints, and the original idempotent responses. Create keys are unique within the run. Capture and void share a key namespace within each authorization and run.
 - `transfers.settles_authorization_hold` routes successful local settlement through the hold owner. Its default preserves ordinary transfer accounting for existing rows.
@@ -252,6 +260,7 @@ Persisted named simulation snapshots carrying source lineage, boot affinity, ser
 | `payload_json` | `TEXT` | `NOT NULL` | Deterministic JSON payload covering clock metadata, accounts/holds, active `fault_rules`, and versioned per-rule PRNG cursors |
 | `checksum_sha256` | `VARCHAR(64)` | `NOT NULL` | Constant-time verified SHA-256 hex digest of `payload_json` |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT CURRENT_TIMESTAMP` | Creation timestamp |
+| `retired_at` | `TIMESTAMPTZ` | Nullable | When the snapshot was retired on request (`V25`); it can no longer be restored, and the row stays as history |
 
 *Index*: `idx_simulation_snapshots_created_at` on `created_at DESC`.
 
@@ -270,6 +279,15 @@ Archives the superseded `RESTORE_PENDING` or `FAILED_RESTORE` row from `simulati
 | `lifecycle_status` | `VARCHAR(32)` | `NOT NULL CHECK (lifecycle_status IN ('RESTORE_PENDING', 'FAILED_RESTORE'))` | Last durable status before superseding |
 | `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | Timestamp of the last durable state update |
 | `superseded_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT CURRENT_TIMESTAMP` | When startup or recovery reset archived the row |
+
+#### `simulation_ended_runs` (`V24__simulation_ended_runs.sql`)
+One row for each run that a reset or a snapshot restore ended, written in the transaction that makes the new run `ACTIVE`. A run that is neither active nor in this table was ended by a recovery, or ended before `V24`. `409 SIMULATION_RUN_ENDED` reads it for `runEndedBy`.
+
+| Column | Type | Constraints | Description |
+|---|---|---|---|
+| `run_id` | `VARCHAR(64)` | `PRIMARY KEY` | The run that ended |
+| `ended_by` | `VARCHAR(32)` | `NOT NULL CHECK (ended_by IN ('RESET', 'SNAPSHOT_RESTORE'))` | What ended it |
+| `ended_at` | `TIMESTAMPTZ` | `NOT NULL` | When the new run became active |
 
 ---
 
@@ -364,7 +382,7 @@ public class TestcontainersConfiguration {
 }
 ```
 
-This dynamically spins up a fresh, isolated PostgreSQL 17 container, applies all Flyway migrations (`V1` through `V20`), runs the test suite, and cleanly tears down the container afterward.
+This dynamically spins up a fresh, isolated PostgreSQL 17 container, applies all Flyway migrations (`V1` through `V25`), runs the test suite, and cleanly tears down the container afterward.
 
 ### Running with Testcontainers Interactively
 You can run the full API application against an ephemeral Testcontainers database without Docker Compose:

@@ -62,6 +62,7 @@ Every error body is `{"code": "...", "message": "..."}`.
 5. **Reversal.** A reversal is a normal `CREDIT` leg with its own `transactionId` and `reversalOf` set to the debit's `transactionId`. It must match a completed debit (same account and amount). A debit can be reversed only once.
 6. **Synthetic only.** Requests without `"provenance": "SYNTHETIC"` are rejected with `400 INVALID_REQUEST`.
 7. **Money is a decimal string** such as `"100.00"`, with up to 8 decimal places. Never a floating-point number.
+8. **Store ID (optional).** A bank that sends `FinSim-Store-Id` sends the same valid ID on every reply ([Store ID](../../docs/contract-v1.md#store-id)). Only `finsim verify` checks this, not the Hurl files.
 
 ## Files
 

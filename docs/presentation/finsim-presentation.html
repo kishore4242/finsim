@@ -517,11 +517,11 @@
                     </div>
                     <div class="feature-card cyan">
                         <div class="card-title">2. Double-Entry Conservation</div>
-                        <div class="card-desc">Money is never created out of thin air. For every transaction across banks, <code>∑ Debits ≡ ∑ Credits</code>. Floating-point math is strictly banned in favor of <code>BigDecimal</code>.</div>
+                        <div class="card-desc">Each journal entry balances debits and credits using <code>BigDecimal</code>. Only the request that owns a transfer can post for it (<a href="https://github.com/mhnuk2007/finsim/issues/585">#585</a>).</div>
                     </div>
                     <div class="feature-card purple">
                         <div class="card-title">3. Deterministic Virtual Clock</div>
-                        <div class="card-desc"><code>DiscreteVirtualClock</code>, scenario <code>ADVANCE_TIME</code>, <code>/api/v1/clock</code> + <code>/api/v1/simulations/*</code> snapshot/reset engine (#32 / #290–#294) with <code>prod</code> guard, and Cockpit clock controls (#264) are live; Cockpit snapshot/reset controls remain tracked in #210.</div>
+                        <div class="card-desc"><code>DiscreteVirtualClock</code>, scenario <code>ADVANCE_TIME</code>, <code>/api/v1/clock</code> + <code>/api/v1/simulations/*</code> snapshot/reset engine (#32 / #290–#294) with <code>prod</code> guard, and Cockpit clock (#264) and snapshot/reset controls (#210) are live.</div>
                     </div>
                     <div class="feature-card rose">
                         <div class="card-title">4. Strict Synthetic Isolation</div>

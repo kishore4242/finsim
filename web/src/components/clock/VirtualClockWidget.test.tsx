@@ -4,13 +4,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualClockWidget } from "./VirtualClockWidget";
 
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({
-    data: {
-      virtualNow: "2026-01-08T12:00:00Z",
-      baseline: "2026-01-01T00:00:00Z",
-      controlEnabled: true,
-      provenance: "SYNTHETIC",
-    },
+  useQuery: ({ queryKey }: { queryKey: string[] }) => ({
+    data:
+      queryKey[0] === "clock"
+        ? {
+            virtualNow: "2026-01-08T12:00:00Z",
+            baseline: "2026-01-01T00:00:00Z",
+            controlEnabled: true,
+            provenance: "SYNTHETIC",
+          }
+        : undefined,
     isError: false,
   }),
   useMutation: () => ({ mutate: vi.fn(), isPending: false }),

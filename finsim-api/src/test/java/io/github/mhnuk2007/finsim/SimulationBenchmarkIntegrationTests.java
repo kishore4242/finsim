@@ -81,7 +81,7 @@ class SimulationBenchmarkIntegrationTests {
   private SimulationLifecycleService benchmarkService(int accounts) {
     SimulationProperties props =
         new SimulationProperties(
-            true, Instant.EPOCH, Duration.ofSeconds(5), fixtureAccounts(accounts));
+            true, Instant.EPOCH, Duration.ofSeconds(5), fixtureAccounts(accounts), 100);
     return new SimulationLifecycleService(
         coordinator,
         props,

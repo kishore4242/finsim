@@ -124,6 +124,8 @@ Snapshots persist metadata and serializable participant state in a `simulation_s
 
 **Virtual clock limitation.** Scheduled callbacks are in-memory `Runnable` instances and cannot be serialized safely. Clock snapshots are therefore restorable only within the same application boot. Restoring a snapshot from a previous boot fails with `SNAPSHOT_INCOMPATIBLE`. FinSim must not silently restore a partial clock. The limitation must be stated in the API documentation, user documentation and Cockpit wherever snapshots are created or restored. Rehydratable, data-described scheduled events may be proposed in a future ADR.
 
+**Retention of snapshots ([#328](https://github.com/mhnuk2007/finsim/issues/328)).** The clock image of a snapshot stays in memory until the snapshot is retired or the process stops. Admission is bounded: the server holds at most `finsim.simulation.max-snapshots` images (`FINSIM_SIMULATION_MAX_SNAPSHOTS`, default 100, at least 1), and refuses a capture at that limit with `SNAPSHOT_LIMIT_REACHED`. It never drops a snapshot to make room, since somebody may still count on it. Retiring is explicit. It releases the image and the place, and writes `retired_at` to the row (`V25`), which stays as history like the runs it refers to. A retired snapshot answers a restore with `SNAPSHOT_RETIRED`, one of an earlier boot with `SNAPSHOT_INCOMPATIBLE`. Snapshots of earlier boots hold no image and take no place.
+
 ### D6. Baseline fixture
 
 Reset restores a configured baseline fixture, defined with the existing `finsim/scenario/v1` participant, account, start-time and seed conventions, referenced by `finsim.simulation.baseline`. The default virtual start time is `Instant.EPOCH` unless configured. Reset creates a new run initialized from the fixture and never rewrites earlier runs.
@@ -132,14 +134,25 @@ Reset restores a configured baseline fixture, defined with the existing `finsim/
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
+| `GET` | `/api/v1/simulations/snapshots` | List snapshots and whether this boot can restore them (`200`) |
 | `POST` | `/api/v1/simulations/snapshots` | Capture a snapshot (`201`) |
+| `DELETE` | `/api/v1/simulations/snapshots/{snapshotId}` | Retire a snapshot (`204`, also when repeated) |
 | `POST` | `/api/v1/simulations/reset` | New run from the baseline fixture (`200`) |
 | `POST` | `/api/v1/simulations/snapshots/{snapshotId}/restore` | Restore a snapshot into a new run (`200`) |
 | `GET` | `/api/v1/simulations/status` | Active run and lifecycle status (`200`) |
 
-Restore creates a new run and never rewinds or deletes the source run. `durationMs` is measured and diagnostic, not a guarantee. The status endpoint distinguishes a healthy active run from `FAILED_RESTORE` and exposes `controlEnabled`.
+Restore creates a new run and never rewinds or deletes the source run. `durationMs` is measured and diagnostic, not a guarantee. The status endpoint distinguishes a healthy active run from `FAILED_RESTORE` and exposes `controlEnabled`, and how many snapshots are held, the limit and the time of the oldest.
 
-**Run of a transfer ([#565](https://github.com/mhnuk2007/finsim/issues/565)).** `Transfer` and `TransferSummary` responses name the run a transfer was created in, in the optional, read-only field `simulationRunId`. A client compares it with `activeRunId` to tell a payment of the active run from history. The comparison is a check before a request and no guard inside it: another client can start a run between the two. A client must therefore not replay a request on the strength of it. That needs the server to accept a request only for an expected run.
+**Run of a transfer ([#565](https://github.com/mhnuk2007/finsim/issues/565)).** `Transfer` and `TransferSummary` responses name the run a transfer was created in, in the optional, read-only field `simulationRunId`. A client compares it with `activeRunId` to tell a payment of the active run from history. The comparison is a check before a request and no guard inside it: another client can start a run between the two. A client must therefore not replay a request on the strength of it, but name the expected run in the request.
+
+**Expected run of a request ([#563](https://github.com/mhnuk2007/finsim/issues/563)).** Idempotency keys belong to one run, so a retry that arrives after a run change is a new payment. Creating a transfer, a withdrawal or an authorization, and capturing or voiding one, take the optional header `FinSim-Simulation-Run`. The server compares it with the run of the work permit that the request holds. No reset or restore can start another run while that permit is held, so the request is executed in the named run or not at all. If they differ, the answer is `409 SIMULATION_RUN_ENDED` with `activeRunId` and `runEndedBy`, before any row is written and any participant is called:
+
+- `RESET` and `SNAPSHOT_RESTORE`: somebody ended the run on purpose, and its payments are closed history. `simulation_ended_runs` (`V24`) records it in the transaction that makes the new run active.
+- `RECOVERY`: every other run that is not active, also one the server does not know. The process started again, perhaps from a backup on another host, and nobody declared the payments finished. An earlier attempt may have moved money, so the client verifies its outcome before it sends a new request. Runs that ended before `V24` count as this too.
+
+Capture and void of an authorization that only ended runs have give the same answer without the header, naming the newest of these runs.
+
+The header is optional, and without it a request goes to the active run as before. The protection therefore needs clients that keep the run ID together with the idempotency key and send both with every attempt.
 
 All mutating endpoints use the guard from ADR 0003, `finsim.simulation.control-enabled` (`false` by default in `application-prod.yml`), returning `403 SIMULATION_CONTROL_DISABLED` when disabled.
 
@@ -147,13 +160,16 @@ All mutating endpoints use the guard from ADR 0003, `finsim.simulation.control-e
 | --- | --- | --- |
 | `SIMULATION_CONTROL_DISABLED` | `403` | Simulation mutation is disabled (defined in ADR 0003) |
 | `SIMULATION_BUSY` | `409` | Cannot enter a lifecycle operation |
+| `SIMULATION_RUN_ENDED` | `409` | The request names a run that is not active. Nothing was changed or sent |
 | `SNAPSHOT_NOT_FOUND` | `404` | Unknown snapshot ID |
+| `SNAPSHOT_LIMIT_REACHED` | `409` | The server holds as many snapshots as it may. Nothing was captured |
+| `SNAPSHOT_RETIRED` | `410` | The snapshot was retired on request and cannot be restored |
 | `SNAPSHOT_INCOMPATIBLE` | `422` | Snapshot cannot be restored in this environment (for example a different boot) |
 | `SNAPSHOT_INTEGRITY_FAILED` | `422` | Checksum or integrity validation failed |
 | `SIMULATION_RESTORE_FAILED` | `500` | Failure after the execution phase began |
 | `INTERNAL_ERROR` | `500` | Unexpected failure before the commit. The active run is unchanged and no reset is needed |
 
-**Contract changes.** `contract/finsim-v1.openapi.yaml` gains the four endpoints above, the new error codes and their `Error.code` examples. `ApiErrorCode`, the HTTP exception mappings, OpenAPI and `ErrorCodeContractTest` must stay aligned. The participant `/finsim/v1/*` contract is unchanged. Update `docs/api-catalogue.md` if `#174` has merged (otherwise include these routes in `#174`).
+**Contract changes.** `contract/finsim-v1.openapi.yaml` gains the endpoints above, the new error codes and their `Error.code` examples. `ApiErrorCode`, the HTTP exception mappings, OpenAPI and `ErrorCodeContractTest` must stay aligned. The participant `/finsim/v1/*` contract is unchanged. Update `docs/api-catalogue.md` if `#174` has merged (otherwise include these routes in `#174`).
 
 ### D8. External participant banks
 
@@ -163,7 +179,7 @@ The initial scope is FinSim-owned state. Sample banks hold their own in-memory b
 
 1. Should run-scoping changes ship inside `#28`'s ledger work or as a separate migration? Also settle `NUMERIC(19,4)` (as drafted in `#28`) versus `NUMERIC(22,8)` (already used in Flyway `V3` and `V8` and tested by `#26`) and the next real Flyway version number (`V8` is already used on `main`).
 2. Is boot-scoped snapshot compatibility acceptable for the first release, given the documented limitation?
-3. What retention policy applies to old runs, snapshots and traces?
+3. What retention policy applies to old runs and traces? (Snapshots are decided in D5.)
 4. Does participant-port ownership preserve ArchUnit and Spring Modulith boundaries—in particular, `finsim-core` or `finsim-api` services implementing a port owned by `finsim-sim`?
 5. Should registry data (institutions, networks, memberships) stay outside run scope as proposed in D1, or should the baseline fixture be able to reset it?
 

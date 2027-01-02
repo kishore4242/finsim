@@ -26,7 +26,9 @@ The [Cards view](https://finsim.mhnuk2007.tech/cockpit/?tab=cards&mode=demo&netw
 
 The timeline gives the virtual time of each step and links a capture to its trace. Holds, voids and expiries call no participant and have no trace. While a capture is `UNKNOWN`, capture and void are blocked, and the view leads to **Resolve Transfer** in Traces.
 
-The API has no list of authorizations, so the view shows the holds made in the current tab, until a reload or a reset. In Live mode the balances are missing, because the API has no endpoint for them yet ([#172](https://github.com/mhnuk2007/finsim/issues/172)).
+The Cards view retains a separate key for each failed request until that request receives its own answer ([#581](https://github.com/mhnuk2007/finsim/pull/581)). A successful action on another hold or a change in the timeline cannot settle the pending request. Repeating a capture already shown in the timeline adds no duplicate step.
+
+The API has no list of authorizations, so the view shows the holds made in the current tab, until a reload, a reset or a restore. In Live mode the balances are missing, because the API has no endpoint for them yet ([#172](https://github.com/mhnuk2007/finsim/issues/172)).
 
 ## Capture and recovery
 
@@ -47,3 +49,7 @@ See the [four-connection capture experiment](capture-pool.md) for measurements a
 Authorization expiry uses virtual time. Database audit timestamps use wall time. FinSim reads virtual time before opening authorization transactions and schedules timers after commit. Clock callbacks check the run, the deadline, and the hold state. Capture and void also enforce expiry on access.
 
 Snapshots include open authorizations and their completed capture links. Restore creates the holds in the new run using the reservations already restored by the ledger, and schedules fresh callbacks against that run. Reset starts with no active authorizations. Snapshot creation returns `409 RECONCILIATION_REQUIRED` while a capture is unsettled.
+
+An authorization of an ended run can still be read, after a reset, a restart or a [restore on another host](../deployment-oracle-cloud.md#state-after-a-restore). GET returns it as it was when the run ended, and `simulationRunId` names that run. Compare it with `activeRunId` of `GET /api/v1/simulations/status`: if they differ, the amount in `remainingHold` is evidence and reserves nothing in the active run, and the hold no longer expires. Capture and void answer `409 SIMULATION_RUN_ENDED` for it and change nothing, and `runEndedBy` says whether the run was ended on purpose. A restored snapshot copies a hold into a new run under the same ID. GET then reads the active run first, and after that the newest run that has the hold. `GET /api/v1/authorizations/{authorizationId}?simulationRunId=...` reads the hold and its captures in one run only, and answers `404` if that run does not have it. `GET /api/v1/transfers?simulationRunId=...` lists the capture transfers of an ended run, with the authorization ID as their `reference`.
+
+A restored hold is an active copy with the same ID. Capture and void work only on the copy of the active run, never on the one of the ended run, so without a run ID a late capture or void that was meant for the old hold reaches the new one. Send the run of the hold as `FinSim-Simulation-Run` with authorize, capture and void: if that run is not active any more, the answer is `409 SIMULATION_RUN_ENDED`, and nothing was changed or sent. Keep the run ID together with the `Idempotency-Key` for a retry.

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -89,10 +91,16 @@ type Bank struct {
 	legs        map[legKey]*legRecord
 	reversed    map[string]bool
 	sequence    int
+	storeID     string
 }
 
-// NewBank returns a bank seeded with the synthetic sample accounts.
+// NewBank returns a bank seeded with the synthetic sample accounts. Its store
+// lives in memory, so each one is new and gets a new random ID.
 func NewBank() *Bank {
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		panic(err)
+	}
 	return &Bank{
 		accounts: map[string]*account{
 			"ACC-1":      {balance: 500 * unitsPerWhole},
@@ -102,6 +110,7 @@ func NewBank() *Bank {
 		idempotency: map[string]idempotencyEntry{},
 		legs:        map[legKey]*legRecord{},
 		reversed:    map[string]bool{},
+		storeID:     hex.EncodeToString(id),
 	}
 }
 

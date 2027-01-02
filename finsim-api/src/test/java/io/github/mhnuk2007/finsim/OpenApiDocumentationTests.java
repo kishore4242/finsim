@@ -85,6 +85,13 @@ class OpenApiDocumentationTests {
             JsonPath.<Object>read(response.body(), "$.paths['/api/v1/simulations/snapshots'].post"))
         .isNotNull();
     assertThat(
+            JsonPath.<Object>read(response.body(), "$.paths['/api/v1/simulations/snapshots'].get"))
+        .isNotNull();
+    assertThat(
+            JsonPath.<Object>read(
+                response.body(), "$.paths['/api/v1/simulations/snapshots/{snapshotId}'].delete"))
+        .isNotNull();
+    assertThat(
             JsonPath.<Object>read(
                 response.body(),
                 "$.paths['/api/v1/simulations/snapshots/{snapshotId}/restore'].post"))

@@ -27,6 +27,8 @@ public class AuthorizationRepository {
       String outcome,
       Instant createdAt) {}
 
+  public record RunAuthorization(String runId, Authorization authorization) {}
+
   public record Event(String fingerprint, String response) {}
 
   private final JdbcTemplate jdbc;
@@ -47,6 +49,25 @@ public class AuthorizationRepository {
             (rs, row) -> authorization(rs),
             runId,
             id)
+        .stream()
+        .findFirst();
+  }
+
+  /**
+   * The authorization in {@code activeRunId}, else in the newest run that has it. Restoring a
+   * snapshot copies an authorization into another run under the same ID.
+   */
+  public Optional<RunAuthorization> findInAnyRun(String activeRunId, String id) {
+    return jdbc
+        .query(
+            """
+        SELECT * FROM authorizations WHERE id = ?
+        ORDER BY (simulation_run_id = ?) DESC, created_at DESC, simulation_run_id DESC
+        LIMIT 1 FOR UPDATE
+        """,
+            (rs, row) -> new RunAuthorization(rs.getString("simulation_run_id"), authorization(rs)),
+            id,
+            activeRunId)
         .stream()
         .findFirst();
   }

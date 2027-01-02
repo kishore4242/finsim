@@ -143,6 +143,8 @@ export interface CaptureAuthorizationRequest {
 export interface AuthorizationResponse {
   authorizationId: string;
   networkId: string;
+  /** The run the hold belongs to. Older servers omit it. */
+  simulationRunId?: string;
   from: AccountRefDto;
   to: AccountRefDto;
   currency: string;
@@ -256,9 +258,29 @@ export type SimulationLifecycleStatus = "ACTIVE" | "RESTORE_PENDING" | "FAILED_R
 /** The part of the status that says which run is active. */
 export interface SimulationStatus {
   activeRunId: string;
+  /** Changes when the server restarts, which ends every snapshot taken before. */
+  bootId?: string;
   lifecycleStatus: SimulationLifecycleStatus;
   /** Whether the simulation takes no new work, because a snapshot, a restore or a reset waits for it. */
   draining: boolean;
+  /** What this server process holds. An older finsim-api does not say it. */
+  snapshots?: { retained: number; limit: number; oldestCreatedAt: string | null };
+}
+
+export interface SimulationSnapshot {
+  snapshotId: string;
+  name: string;
+  sourceRunId: string;
+  bootId: string;
+  virtualTimestamp: string;
+  /** Whether the server process that answered can restore it. */
+  restorable: boolean;
+}
+
+/** The answer to a reset or a restore, which each start a new run. */
+export interface SimulationTransition {
+  simulationRunId: string;
+  lifecycleStatus: SimulationLifecycleStatus;
 }
 
 /** Exactly one of the two, as the API requires. */

@@ -1,11 +1,11 @@
 package io.github.mhnuk2007.finsim.samples.atm;
 
-import io.github.mhnuk2007.finsim.samples.atm.AtmService.Outcome;
+import io.github.mhnuk2007.finsim.samples.atm.AtmService.Reply;
 import io.github.mhnuk2007.finsim.samples.atm.AtmService.SampleFaultSpec;
 import io.github.mhnuk2007.finsim.samples.atm.Contract.AtmDispenseRequest;
 import io.github.mhnuk2007.finsim.samples.atm.Contract.Capabilities;
-import io.github.mhnuk2007.finsim.samples.atm.Contract.ErrorBody;
 import io.github.mhnuk2007.finsim.samples.atm.Contract.Health;
+import jakarta.servlet.http.HttpServletResponse;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.ResponseEntity;
@@ -42,22 +42,21 @@ class AtmController {
   @PostMapping("/finsim/v1/atm/dispenses")
   ResponseEntity<Object> dispense(
       @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey,
-      @RequestBody AtmDispenseRequest request) {
-    Outcome outcome = atm.dispense(idempotencyKey, request);
-    return ResponseEntity.status(outcome.status()).body(outcome.body());
+      @RequestBody AtmDispenseRequest request,
+      HttpServletResponse response) {
+    return send(atm.dispense(idempotencyKey, request), response);
   }
 
   @GetMapping("/finsim/v1/atm/dispenses/{transactionId}")
-  ResponseEntity<Object> dispenseStatus(@PathVariable("transactionId") String transactionId) {
-    return atm.status(transactionId)
-        .<ResponseEntity<Object>>map(ResponseEntity::ok)
-        .orElseGet(
-            () ->
-                ResponseEntity.status(404)
-                    .body(
-                        new ErrorBody(
-                            "LEG_NOT_FOUND",
-                            "This ATM terminal has no record of that dispense command.")));
+  ResponseEntity<Object> dispenseStatus(
+      @PathVariable("transactionId") String transactionId, HttpServletResponse response) {
+    return send(atm.status(transactionId), response);
+  }
+
+  /** Replaces the filter's store ID: a reset since then would pair it with another store. */
+  private static ResponseEntity<Object> send(Reply reply, HttpServletResponse response) {
+    response.setHeader(StoreIdFilter.HEADER, reply.storeId());
+    return ResponseEntity.status(reply.status()).body(reply.body());
   }
 
   /** Demo helper (non-contract): inspect physical cassette denomination counts and stock. */

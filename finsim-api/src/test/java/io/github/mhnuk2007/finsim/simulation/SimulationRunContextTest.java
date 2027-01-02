@@ -3,6 +3,8 @@ package io.github.mhnuk2007.finsim.simulation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.mhnuk2007.finsim.core.LedgerInvariants;
@@ -20,6 +22,7 @@ import io.github.mhnuk2007.finsim.sim.SimulationLifecycleState;
 import io.github.mhnuk2007.finsim.sim.VirtualClock;
 import io.github.mhnuk2007.finsim.sim.VirtualClockSnapshotParticipant;
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.AdvanceClockRequest;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SimulationRunEndedException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -62,6 +65,37 @@ class SimulationRunContextTest {
       assertThat(defaultPermit.simulationRunId())
           .isEqualTo(LedgerInvariants.DEFAULT_SIMULATION_RUN_ID);
     }
+  }
+
+  @Test
+  @DisplayName(
+      "Issue #563: the expected run is compared with the run of the permit, not the status")
+  void expectedRunIsComparedWithThePermit() {
+    SimulationCoordinator coordinator = mock(SimulationCoordinator.class);
+    WorkPermit permit = mock(WorkPermit.class);
+    // A reset between a look at the status and the permit: the status still has the old run.
+    when(coordinator.status())
+        .thenReturn(
+            new SimulationCoordinator.Status(
+                "run-old", SimulationLifecycleState.ACTIVE, "boot-1", 0, false));
+    when(coordinator.acquireWorkPermit()).thenReturn(permit);
+    when(permit.simulationRunId()).thenReturn("run-new");
+    SimulationRunContext ctx = new SimulationRunContext(coordinator);
+
+    assertThatThrownBy(() -> ctx.acquireWorkPermit("run-old"))
+        .isInstanceOfSatisfying(
+            SimulationRunEndedException.class,
+            ex -> {
+              assertThat(ex.runId()).isEqualTo("run-old");
+              assertThat(ex.activeRunId()).isEqualTo("run-new");
+            });
+    verify(permit).close();
+
+    try (WorkPermit held = ctx.acquireWorkPermit("run-new")) {
+      assertThat(held.simulationRunId()).isEqualTo("run-new");
+      verify(permit).close();
+    }
+    verify(permit, times(2)).close();
   }
 
   @Test

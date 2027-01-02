@@ -48,7 +48,9 @@ public class TransferOrchestrator {
 
   private final Registry registry;
   private final ParticipantClient participantClient;
+  private final ParticipantStores stores;
   private final TransferPersistenceHelper persistenceHelper;
+  private final OwnedCalls ownedCalls;
   private final TransferTraceRecorder traceRecorder;
   private final FaultService faultService;
   private final LedgerService ledgerService;
@@ -60,6 +62,7 @@ public class TransferOrchestrator {
       Registry registry,
       ParticipantClient participantClient,
       TransferPersistenceHelper persistenceHelper,
+      OwnedCalls ownedCalls,
       TransferTraceRecorder traceRecorder,
       FaultService faultService,
       LedgerService ledgerService,
@@ -67,7 +70,9 @@ public class TransferOrchestrator {
       SimulationRunContext runContext) {
     this.registry = registry;
     this.participantClient = participantClient;
+    this.stores = new ParticipantStores(participantClient, persistenceHelper);
     this.persistenceHelper = persistenceHelper;
+    this.ownedCalls = ownedCalls;
     this.traceRecorder = traceRecorder;
     this.faultService = faultService;
     this.ledgerService = ledgerService;
@@ -87,6 +92,7 @@ public class TransferOrchestrator {
         registry,
         participantClient,
         persistenceHelper,
+        new OwnedCalls(persistenceHelper, clock),
         traceRecorder,
         faultService,
         ledgerService,
@@ -236,6 +242,10 @@ public class TransferOrchestrator {
           ex.getMessage());
     }
 
+    // Ask for the stores before the transfer exists, so that its age does not include the answer.
+    String sourceStoreId = stores.storeId(fromInst);
+    String destinationStoreId = stores.storeId(toInst);
+
     // 2. Initialize Transfer aggregate in CREATED state, transition to ACCEPTED, then IN_PROGRESS
     Instant now = clock.instant();
     Transfer transfer =
@@ -246,6 +256,7 @@ public class TransferOrchestrator {
     }
     transfer.accept("accepted", clock.instant());
     transfer.startProcessing("debit_source", clock.instant());
+    transfer.recordStoreIds(sourceStoreId, destinationStoreId);
 
     // 2b. Save it together with the check against active holds, before the external debit.
     if (ledgerService != null && !settlesAuthorizationHold) {
@@ -303,19 +314,14 @@ public class TransferOrchestrator {
             transactionId,
             "DEBIT",
             from.accountReference(),
-            new MoneyPayload(money.amount().toPlainString(), money.currency()),
+            MoneyPayload.of(money.amount(), money.currency()),
             request.reference(),
             null,
             "SYNTHETIC");
 
     PaymentCallOutcome debitOutcome =
         sendLeg(
-            transactionId,
-            "debit_source",
-            fromInst.id(),
-            fromInst.baseUrl(),
-            debitKey,
-            debitPayload);
+            transfer, "debit_source", fromInst.id(), fromInst.baseUrl(), debitKey, debitPayload);
 
     switch (debitOutcome.status()) {
       case REJECTED -> {
@@ -325,33 +331,25 @@ public class TransferOrchestrator {
             Emitter.SOURCE,
             debitOutcome.errorMessage(),
             clock.instant());
-        if (traceRecorder != null) {
-          traceRecorder.recordStateChange(
-              transactionId,
-              "debit_source",
-              TransferState.IN_PROGRESS,
-              TransferState.REJECTED,
-              clock.instant());
-        }
-        persistTransfer(transfer);
+        persistTransfer(
+            transfer,
+            () ->
+                recordStateChange(
+                    transfer, "debit_source", TransferState.IN_PROGRESS, TransferState.REJECTED));
         return transfer;
       }
       case TIMED_OUT -> {
         transfer.markUnknown(
             "debit_source",
             PendingAction.NONE,
-            false,
+            debitOutcome.needsReview(),
             debitOutcome.errorMessage(),
             clock.instant());
-        if (traceRecorder != null) {
-          traceRecorder.recordStateChange(
-              transactionId,
-              "debit_source",
-              TransferState.IN_PROGRESS,
-              TransferState.UNKNOWN,
-              clock.instant());
-        }
-        persistTransfer(transfer);
+        persistTransfer(
+            transfer,
+            () ->
+                recordStateChange(
+                    transfer, "debit_source", TransferState.IN_PROGRESS, TransferState.UNKNOWN));
         return transfer;
       }
       case COMPLETED -> {
@@ -370,14 +368,14 @@ public class TransferOrchestrator {
             transactionId,
             "CREDIT",
             to.accountReference(),
-            new MoneyPayload(money.amount().toPlainString(), money.currency()),
+            MoneyPayload.of(money.amount(), money.currency()),
             request.reference(),
             null,
             "SYNTHETIC");
 
     PaymentCallOutcome creditOutcome =
         sendLeg(
-            transactionId,
+            transfer,
             "credit_destination",
             toInst.id(),
             toInst.baseUrl(),
@@ -386,58 +384,42 @@ public class TransferOrchestrator {
 
     switch (creditOutcome.status()) {
       case COMPLETED -> {
-        recordLedgerLeg(
-            transfer,
-            "settle",
-            JournalEntryType.STANDARD,
-            null,
-            from,
-            to,
-            "Transfer settled from " + fromInst.id() + " to " + toInst.id());
         transfer.complete("credit_destination", clock.instant());
-        if (traceRecorder != null) {
-          traceRecorder.recordStateChange(
-              transactionId,
-              "credit_destination",
-              TransferState.IN_PROGRESS,
-              TransferState.COMPLETED,
-              clock.instant());
-        }
+        persistTransfer(
+            transfer,
+            () -> {
+              recordLedgerLeg(
+                  transfer,
+                  "settle",
+                  JournalEntryType.STANDARD,
+                  null,
+                  from,
+                  to,
+                  "Transfer settled from " + fromInst.id() + " to " + toInst.id());
+              recordStateChange(
+                  transfer,
+                  "credit_destination",
+                  TransferState.IN_PROGRESS,
+                  TransferState.COMPLETED);
+            });
       }
       case TIMED_OUT -> {
-        recordLedgerLeg(
-            transfer,
-            "debit",
-            JournalEntryType.STANDARD,
-            null,
-            from,
-            LedgerService.TRANSFER_CLEARING,
-            "Transfer debit committed at " + fromInst.id());
         // A timeout on credit moves the transfer to UNKNOWN (never REJECTED!)
         transfer.markUnknown(
             "credit_destination",
             PendingAction.RETRY_CREDIT,
-            false,
+            creditOutcome.needsReview(),
             creditOutcome.errorMessage(),
             clock.instant());
-        if (traceRecorder != null) {
-          traceRecorder.recordStateChange(
-              transactionId,
-              "credit_destination",
-              TransferState.IN_PROGRESS,
-              TransferState.UNKNOWN,
-              clock.instant());
-        }
+        persistTransfer(
+            transfer,
+            () -> {
+              recordLedgerDebit(transfer, "committed");
+              recordStateChange(
+                  transfer, "credit_destination", TransferState.IN_PROGRESS, TransferState.UNKNOWN);
+            });
       }
       case REJECTED -> {
-        recordLedgerLeg(
-            transfer,
-            "debit",
-            JournalEntryType.STANDARD,
-            null,
-            from,
-            LedgerService.TRANSFER_CLEARING,
-            "Transfer debit committed at " + fromInst.id());
         // Destination definitively rejected credit after debit succeeded.
         // Move to UNKNOWN with REVERSE_DEBIT so compensating reversal can be safely executed.
         String destReason = normalizeRejectionReason(creditOutcome.reasonCode());
@@ -447,20 +429,16 @@ public class TransferOrchestrator {
             false,
             formatRejectionContext(destReason, creditOutcome.errorMessage()),
             clock.instant());
-        if (traceRecorder != null) {
-          traceRecorder.recordStateChange(
-              transactionId,
-              "credit_destination",
-              TransferState.IN_PROGRESS,
-              TransferState.UNKNOWN,
-              clock.instant());
-        }
-        persistTransfer(transfer);
+        persistTransfer(
+            transfer,
+            () -> {
+              recordLedgerDebit(transfer, "committed");
+              recordStateChange(
+                  transfer, "credit_destination", TransferState.IN_PROGRESS, TransferState.UNKNOWN);
+            });
         return executeReversal(transfer, fromInst, destReason);
       }
     }
-
-    persistTransfer(transfer);
     return transfer;
   }
 
@@ -487,19 +465,11 @@ public class TransferOrchestrator {
       if (alreadySettledInLedger) {
         Instant resolvedAt = clock.instant();
         transfer.complete("resolve", resolvedAt);
-        if (traceRecorder != null) {
-          traceRecorder.recordTogether(
-              () -> {
-                traceRecorder.recordStage(transfer.getId(), "stale_ledger_recovery", resolvedAt);
-                traceRecorder.recordStateChange(
-                    transfer.getId(),
-                    "stale_ledger_recovery",
-                    TransferState.UNKNOWN,
-                    TransferState.COMPLETED,
-                    resolvedAt);
-              });
-        }
-        persistTransfer(transfer);
+        persistTransfer(
+            transfer,
+            () ->
+                recordResolution(
+                    transfer, "stale_ledger_recovery", TransferState.COMPLETED, resolvedAt));
         return transfer;
       }
     }
@@ -544,7 +514,9 @@ public class TransferOrchestrator {
     Instant debitCallAt = clock.instant();
     Optional<ParticipantClient.LegResponsePayload> debitLegOpt;
     try {
-      debitLegOpt = queryLegStatus(transfer, fromInst, transfer.getId(), "DEBIT");
+      debitLegOpt =
+          queryLegStatus(
+              transfer, fromInst, transfer.getId(), "DEBIT", transfer.getSourceStoreId());
       if (traceRecorder != null) {
         traceRecorder.recordOutboundCall(
             transfer.getId(),
@@ -567,6 +539,7 @@ public class TransferOrchestrator {
             debitCallAt);
       }
       // Row 7: Query timed out or errored -> stays UNKNOWN
+      ParticipantStores.flagReplacedStore(transfer, ex, clock.instant());
       transfer.recordStage(
           "query_debit",
           StageOutcome.UNKNOWN,
@@ -584,19 +557,9 @@ public class TransferOrchestrator {
           Emitter.FINSIM,
           "Debit leg was not found at source institution",
           clock.instant());
-      if (traceRecorder != null) {
-        traceRecorder.recordTogether(
-            () -> {
-              traceRecorder.recordStage(transfer.getId(), "resolve", clock.instant());
-              traceRecorder.recordStateChange(
-                  transfer.getId(),
-                  "resolve",
-                  TransferState.UNKNOWN,
-                  TransferState.REJECTED,
-                  clock.instant());
-            });
-      }
-      persistTransfer(transfer);
+      persistTransfer(
+          transfer,
+          () -> recordResolution(transfer, "resolve", TransferState.REJECTED, clock.instant()));
       return transfer;
     }
 
@@ -614,19 +577,9 @@ public class TransferOrchestrator {
           Emitter.SOURCE,
           "Debit leg was rejected by source institution",
           clock.instant());
-      if (traceRecorder != null) {
-        traceRecorder.recordTogether(
-            () -> {
-              traceRecorder.recordStage(transfer.getId(), "resolve", clock.instant());
-              traceRecorder.recordStateChange(
-                  transfer.getId(),
-                  "resolve",
-                  TransferState.UNKNOWN,
-                  TransferState.REJECTED,
-                  clock.instant());
-            });
-      }
-      persistTransfer(transfer);
+      persistTransfer(
+          transfer,
+          () -> recordResolution(transfer, "resolve", TransferState.REJECTED, clock.instant()));
       return transfer;
     }
 
@@ -641,15 +594,7 @@ public class TransferOrchestrator {
       return transfer;
     }
 
-    // 2. Debit is COMPLETED. Query credit leg at destination institution
-    recordLedgerLeg(
-        transfer,
-        "debit",
-        JournalEntryType.STANDARD,
-        null,
-        transfer.getFrom(),
-        LedgerService.TRANSFER_CLEARING,
-        "Transfer debit confirmed at " + fromInst.id());
+    // 2. Debit is COMPLETED. Each save below posts it. Query credit leg at destination institution
     if (traceRecorder != null) {
       traceRecorder.recordStage(transfer.getId(), "query_credit", clock.instant());
     }
@@ -657,7 +602,9 @@ public class TransferOrchestrator {
     Instant creditCallAt = clock.instant();
     Optional<ParticipantClient.LegResponsePayload> creditLegOpt;
     try {
-      creditLegOpt = queryLegStatus(transfer, toInst, transfer.getId(), "CREDIT");
+      creditLegOpt =
+          queryLegStatus(
+              transfer, toInst, transfer.getId(), "CREDIT", transfer.getDestinationStoreId());
       if (traceRecorder != null) {
         traceRecorder.recordOutboundCall(
             transfer.getId(),
@@ -680,39 +627,26 @@ public class TransferOrchestrator {
             creditCallAt);
       }
       // Row 7: Credit query timed out or errored -> stays UNKNOWN
+      ParticipantStores.flagReplacedStore(transfer, ex, clock.instant());
       transfer.recordStage(
           "query_credit",
           StageOutcome.UNKNOWN,
           "Failed to query credit leg at destination: " + ex.getMessage(),
           clock.instant());
-      persistTransfer(transfer);
+      persistTransfer(transfer, () -> recordLedgerDebit(transfer, "confirmed"));
       return transfer;
     }
 
     // Row 3: Destination credit is COMPLETED -> Both legs applied -> COMPLETED
     if (creditLegOpt.isPresent() && "COMPLETED".equalsIgnoreCase(creditLegOpt.get().status())) {
-      recordLedgerLeg(
-          transfer,
-          "credit",
-          JournalEntryType.STANDARD,
-          null,
-          LedgerService.TRANSFER_CLEARING,
-          transfer.getTo(),
-          "Transfer credit confirmed at " + toInst.id());
       transfer.complete("resolve", clock.instant());
-      if (traceRecorder != null) {
-        traceRecorder.recordTogether(
-            () -> {
-              traceRecorder.recordStage(transfer.getId(), "resolve", clock.instant());
-              traceRecorder.recordStateChange(
-                  transfer.getId(),
-                  "resolve",
-                  TransferState.UNKNOWN,
-                  TransferState.COMPLETED,
-                  clock.instant());
-            });
-      }
-      persistTransfer(transfer);
+      persistTransfer(
+          transfer,
+          () -> {
+            recordLedgerDebit(transfer, "confirmed");
+            recordLedgerCredit(transfer, "confirmed");
+            recordResolution(transfer, "resolve", TransferState.COMPLETED, clock.instant());
+          });
       return transfer;
     }
 
@@ -725,7 +659,7 @@ public class TransferOrchestrator {
           StageOutcome.UNKNOWN,
           "Destination reported credit status ACCEPTED",
           clock.instant());
-      persistTransfer(transfer);
+      persistTransfer(transfer, () -> recordLedgerDebit(transfer, "confirmed"));
       return transfer;
     }
 
@@ -741,56 +675,51 @@ public class TransferOrchestrator {
               transfer.getId(),
               "CREDIT",
               transfer.getTo().accountReference(),
-              new MoneyPayload(
-                  transfer.getMoney().amount().toPlainString(), transfer.getMoney().currency()),
+              MoneyPayload.of(transfer.getMoney().amount(), transfer.getMoney().currency()),
               transfer.getReference(),
               null,
               "SYNTHETIC");
 
       PaymentCallOutcome creditOutcome =
           sendLeg(
-              transfer.getId(),
-              "resolve_credit",
-              toInst.id(),
-              toInst.baseUrl(),
-              creditKey,
-              creditPayload);
+              transfer, "resolve_credit", toInst.id(), toInst.baseUrl(), creditKey, creditPayload);
 
       switch (creditOutcome.status()) {
         case COMPLETED -> {
-          recordLedgerLeg(
-              transfer,
-              "credit",
-              JournalEntryType.STANDARD,
-              null,
-              LedgerService.TRANSFER_CLEARING,
-              transfer.getTo(),
-              "Transfer credit resolved at " + toInst.id());
           transfer.complete("resolve_credit", clock.instant());
-          if (traceRecorder != null) {
-            traceRecorder.recordStateChange(
-                transfer.getId(),
-                "resolve_credit",
-                TransferState.UNKNOWN,
-                TransferState.COMPLETED,
-                clock.instant());
-          }
-          persistTransfer(transfer);
+          persistTransfer(
+              transfer,
+              () -> {
+                recordLedgerDebit(transfer, "confirmed");
+                recordLedgerCredit(transfer, "resolved");
+                recordStateChange(
+                    transfer, "resolve_credit", TransferState.UNKNOWN, TransferState.COMPLETED);
+              });
           return transfer;
         }
         case TIMED_OUT -> {
-          transfer.updateResolutionStatus(PendingAction.RETRY_CREDIT, false, clock.instant());
+          transfer.updateResolutionStatus(
+              PendingAction.RETRY_CREDIT,
+              creditOutcome.needsReview()
+                  || ParticipantClient.hadConflict(
+                      transfer, "credit_destination", "resolve_credit"),
+              clock.instant());
           transfer.recordStage(
               "resolve_credit",
               StageOutcome.UNKNOWN,
               "Re-sending credit timed out: " + creditOutcome.errorMessage(),
               clock.instant());
-          persistTransfer(transfer);
+          persistTransfer(transfer, () -> recordLedgerDebit(transfer, "confirmed"));
           return transfer;
         }
         case REJECTED -> {
           // Re-send resulted in definitive rejection -> proceed to Row 5 (reversal)
-          return executeReversal(transfer, fromInst, creditOutcome.reasonCode());
+          return reverseDebit(
+              transfer,
+              fromInst,
+              "resolve_credit",
+              creditOutcome.reasonCode(),
+              creditOutcome.errorMessage());
         }
       }
     }
@@ -798,7 +727,12 @@ public class TransferOrchestrator {
     // Row 5: Credit was definitively REJECTED by destination -> Reverse debit
     ParticipantClient.LegResponsePayload creditLeg = creditLegOpt.get();
     if ("REJECTED".equalsIgnoreCase(creditLeg.status())) {
-      return executeReversal(transfer, fromInst, creditLeg.reasonCode());
+      return reverseDebit(
+          transfer,
+          fromInst,
+          "query_credit",
+          creditLeg.reasonCode(),
+          "Destination reported credit status REJECTED");
     }
 
     // Any other unexpected state -> stays UNKNOWN
@@ -807,8 +741,18 @@ public class TransferOrchestrator {
         StageOutcome.UNKNOWN,
         "Ambiguous participant state during resolution",
         clock.instant());
-    persistTransfer(transfer);
+    persistTransfer(transfer, () -> recordLedgerDebit(transfer, "confirmed"));
     return transfer;
+  }
+
+  /** Saves that only the reversal is left, and why, before the reversal is sent. */
+  private Transfer reverseDebit(
+      Transfer transfer, Institution fromInst, String stage, String reasonCode, String message) {
+    transfer.updateResolutionStatus(PendingAction.REVERSE_DEBIT, false, clock.instant());
+    transfer.recordStage(
+        stage, StageOutcome.UNKNOWN, formatRejectionContext(reasonCode, message), clock.instant());
+    persistTransfer(transfer, () -> recordLedgerDebit(transfer, "confirmed"));
+    return executeReversal(transfer, fromInst, reasonCode);
   }
 
   private Transfer resolvePendingReversal(Transfer transfer, Institution fromInst) {
@@ -822,7 +766,8 @@ public class TransferOrchestrator {
     Instant revCallAt = clock.instant();
     Optional<ParticipantClient.LegResponsePayload> revLegOpt;
     try {
-      revLegOpt = queryLegStatus(transfer, fromInst, revTxId, "CREDIT");
+      revLegOpt =
+          queryLegStatus(transfer, fromInst, revTxId, "CREDIT", transfer.getSourceStoreId());
       if (traceRecorder != null) {
         traceRecorder.recordOutboundCall(
             transfer.getId(),
@@ -844,6 +789,7 @@ public class TransferOrchestrator {
             System.currentTimeMillis() - revStart,
             revCallAt);
       }
+      ParticipantStores.flagReplacedStore(transfer, ex, clock.instant());
       transfer.recordStage(
           "query_reversal",
           StageOutcome.UNKNOWN,
@@ -857,26 +803,19 @@ public class TransferOrchestrator {
     if (revLegOpt.isPresent()) {
       ParticipantClient.LegResponsePayload revLeg = revLegOpt.get();
       if ("COMPLETED".equalsIgnoreCase(revLeg.status())) {
-        recordLedgerReversal(transfer, fromInst);
         transfer.reject(
             "resolve_reversal",
             destReason,
             Emitter.DESTINATION,
             "Reversal completed after destination rejection",
             clock.instant());
-        if (traceRecorder != null) {
-          traceRecorder.recordTogether(
-              () -> {
-                traceRecorder.recordStage(transfer.getId(), "resolve_reversal", clock.instant());
-                traceRecorder.recordStateChange(
-                    transfer.getId(),
-                    "resolve_reversal",
-                    TransferState.UNKNOWN,
-                    TransferState.REJECTED,
-                    clock.instant());
-              });
-        }
-        persistTransfer(transfer);
+        persistTransfer(
+            transfer,
+            () -> {
+              recordLedgerReversal(transfer, fromInst);
+              recordResolution(
+                  transfer, "resolve_reversal", TransferState.REJECTED, clock.instant());
+            });
         return transfer;
       }
       if ("REJECTED".equalsIgnoreCase(revLeg.status())) {
@@ -900,6 +839,19 @@ public class TransferOrchestrator {
       return transfer;
     }
 
+    if (ParticipantClient.IDEMPOTENCY_CONFLICT.equals(destReason)) {
+      // Earlier versions took a conflict for a rejection. Nothing was paid back yet, so the
+      // destination decides again.
+      transfer.updateResolutionStatus(PendingAction.RETRY_CREDIT, true, clock.instant());
+      transfer.recordStage(
+          "query_reversal",
+          StageOutcome.UNKNOWN,
+          "An idempotency conflict does not justify the reversal; asking the destination again",
+          clock.instant());
+      persistTransfer(transfer);
+      return resolveTracked(transfer);
+    }
+
     return executeReversal(transfer, fromInst, destReason);
   }
 
@@ -916,46 +868,40 @@ public class TransferOrchestrator {
             revTxId,
             "CREDIT",
             transfer.getFrom().accountReference(),
-            new MoneyPayload(
-                transfer.getMoney().amount().toPlainString(), transfer.getMoney().currency()),
+            MoneyPayload.of(transfer.getMoney().amount(), transfer.getMoney().currency()),
             "Reversal of " + transfer.getId(),
             transfer.getId(),
             "SYNTHETIC");
 
     PaymentCallOutcome revOutcome =
         sendLeg(
-            transfer.getId(),
-            "resolve_reversal",
-            fromInst.id(),
-            fromInst.baseUrl(),
-            revKey,
-            revPayload);
+            transfer, "resolve_reversal", fromInst.id(), fromInst.baseUrl(), revKey, revPayload);
 
     switch (revOutcome.status()) {
       case COMPLETED -> {
         // Reversal succeeded: terminal REJECTED state with destination's reason code
-        recordLedgerReversal(transfer, fromInst);
         transfer.reject(
             "resolve_reversal",
             destReason,
             Emitter.DESTINATION,
             "Reversal completed after destination rejection",
             clock.instant());
-        if (traceRecorder != null) {
-          traceRecorder.recordStateChange(
-              transfer.getId(),
-              "resolve_reversal",
-              TransferState.UNKNOWN,
-              TransferState.REJECTED,
-              clock.instant());
-        }
-        persistTransfer(transfer);
+        persistTransfer(
+            transfer,
+            () -> {
+              recordLedgerReversal(transfer, fromInst);
+              recordStateChange(
+                  transfer, "resolve_reversal", TransferState.UNKNOWN, TransferState.REJECTED);
+            });
         return transfer;
       }
       case TIMED_OUT -> {
         // Reversal call timed out: stays UNKNOWN with pendingAction: REVERSE_DEBIT,
-        // needsManualReview: false
-        transfer.updateResolutionStatus(PendingAction.REVERSE_DEBIT, false, clock.instant());
+        // needsManualReview: false, or true after an idempotency conflict, this one or an earlier
+        transfer.updateResolutionStatus(
+            PendingAction.REVERSE_DEBIT,
+            revOutcome.needsReview() || ParticipantClient.hadConflict(transfer, "resolve_reversal"),
+            clock.instant());
         transfer.recordStage(
             "resolve_reversal",
             StageOutcome.UNKNOWN,
@@ -983,13 +929,17 @@ public class TransferOrchestrator {
   }
 
   private Optional<ParticipantClient.LegResponsePayload> queryLegStatus(
-      Transfer transfer, Institution institution, String transactionId, String direction) {
+      Transfer transfer,
+      Institution institution,
+      String transactionId,
+      String direction,
+      String storeId) {
     if (transfer.settlesAuthorizationHold()
         && !institution.capabilities().contains(Capability.STATUS_QUERY)) {
       throw new RegistryExceptions.CapabilityNotSupported(
           institution.id(), Capability.STATUS_QUERY);
     }
-    return participantClient.queryLegStatus(institution.baseUrl(), transactionId, direction);
+    return stores.queryLeg(institution, transactionId, direction, storeId);
   }
 
   private static String normalizeRejectionReason(String rejectionReason) {
@@ -1023,12 +973,13 @@ public class TransferOrchestrator {
   }
 
   private PaymentCallOutcome sendLeg(
-      String transactionId,
+      Transfer transfer,
       String stage,
       String targetInstitutionId,
       String baseUrl,
       String idempotencyKey,
       LegRequestPayload payload) {
+    String transactionId = transfer.getId();
     long start = System.currentTimeMillis();
     Instant callAt = clock.instant();
 
@@ -1046,24 +997,29 @@ public class TransferOrchestrator {
         if (decision.faultType() == FaultType.TIMEOUT) {
           if (decision.behavior() == FaultBehavior.RESPONSE_LOST_AFTER_PROCESSING) {
             // Forward the payment leg so the participant processes it, then drop the response.
-            try {
-              PaymentCallOutcome delivered =
-                  participantClient.applyLeg(baseUrl, idempotencyKey, payload);
-              log.debug(
-                  "RESPONSE_LOST_AFTER_PROCESSING forwarded leg tx={} stage={} target={} status={} reasonCode={}",
-                  transactionId,
-                  stage,
-                  targetInstitutionId,
-                  delivered != null ? delivered.status() : null,
-                  delivered != null ? delivered.reasonCode() : null);
-            } catch (RuntimeException ex) {
-              log.warn(
-                  "RESPONSE_LOST_AFTER_PROCESSING leg delivery failed tx={} stage={} target={}: {}",
-                  transactionId,
-                  stage,
-                  targetInstitutionId,
-                  ex.getMessage());
-            }
+            ownedCalls.send(
+                transfer,
+                () -> {
+                  try {
+                    PaymentCallOutcome delivered =
+                        participantClient.applyLeg(baseUrl, idempotencyKey, payload);
+                    log.debug(
+                        "RESPONSE_LOST_AFTER_PROCESSING forwarded leg tx={} stage={} target={} status={} reasonCode={}",
+                        transactionId,
+                        stage,
+                        targetInstitutionId,
+                        delivered != null ? delivered.status() : null,
+                        delivered != null ? delivered.reasonCode() : null);
+                  } catch (RuntimeException ex) {
+                    log.warn(
+                        "RESPONSE_LOST_AFTER_PROCESSING leg delivery failed tx={} stage={} target={}: {}",
+                        transactionId,
+                        stage,
+                        targetInstitutionId,
+                        ex.getMessage());
+                  }
+                  return null;
+                });
           }
           long durationMs = System.currentTimeMillis() - start;
           PaymentCallOutcome outcome =
@@ -1083,12 +1039,15 @@ public class TransferOrchestrator {
             }
           }
         } else if (decision.faultType() == FaultType.DUPLICATE_DELIVERY) {
-          participantClient.applyLeg(baseUrl, idempotencyKey, payload);
+          ownedCalls.send(
+              transfer, () -> participantClient.applyLeg(baseUrl, idempotencyKey, payload));
         }
       }
     }
 
-    PaymentCallOutcome outcome = participantClient.applyLeg(baseUrl, idempotencyKey, payload);
+    PaymentCallOutcome outcome =
+        ownedCalls.send(
+            transfer, () -> participantClient.applyLeg(baseUrl, idempotencyKey, payload));
     long durationMs = System.currentTimeMillis() - start;
     if (traceRecorder != null) {
       traceRecorder.recordOutboundCall(
@@ -1136,15 +1095,66 @@ public class TransferOrchestrator {
     return transfer;
   }
 
+  /** See {@link OwnedCalls#isUnderWay}. */
+  public boolean isCallUnderWay(String transferId) {
+    return ownedCalls.isUnderWay(transferId);
+  }
+
   public void persistTransfer(Transfer transfer) {
     persistenceHelper.persistTransfer(transfer);
+    confirmFaultUses();
+  }
+
+  private void persistTransfer(Transfer transfer, Runnable effects) {
+    persistenceHelper.persistTransfer(transfer, effects);
+    confirmFaultUses();
+  }
+
+  private void confirmFaultUses() {
     if (faultService != null) {
       faultService.confirmUses();
     }
   }
 
+  private void recordStateChange(
+      Transfer transfer, String stage, TransferState fromState, TransferState toState) {
+    if (traceRecorder != null) {
+      traceRecorder.recordStateChange(transfer.getId(), stage, fromState, toState, clock.instant());
+    }
+  }
+
+  private void recordResolution(
+      Transfer transfer, String stage, TransferState toState, Instant at) {
+    if (traceRecorder != null) {
+      traceRecorder.recordStage(transfer.getId(), stage, at);
+      traceRecorder.recordStateChange(transfer.getId(), stage, TransferState.UNKNOWN, toState, at);
+    }
+  }
+
   private TrackedUses trackFaultUses() {
     return faultService != null ? faultService.trackUses() : null;
+  }
+
+  private void recordLedgerDebit(Transfer transfer, String how) {
+    recordLedgerLeg(
+        transfer,
+        "debit",
+        JournalEntryType.STANDARD,
+        null,
+        transfer.getFrom(),
+        LedgerService.TRANSFER_CLEARING,
+        "Transfer debit " + how + " at " + transfer.getFrom().institutionId());
+  }
+
+  private void recordLedgerCredit(Transfer transfer, String how) {
+    recordLedgerLeg(
+        transfer,
+        "credit",
+        JournalEntryType.STANDARD,
+        null,
+        LedgerService.TRANSFER_CLEARING,
+        transfer.getTo(),
+        "Transfer credit " + how + " at " + transfer.getTo().institutionId());
   }
 
   private void recordLedgerReversal(Transfer transfer, Institution fromInst) {

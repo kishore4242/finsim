@@ -45,3 +45,5 @@ pytest
 ```
 
 The implementation uses `decimal.Decimal` for all monetary calculations. Amounts and balances have up to 14 whole digits and 8 decimals: a larger amount returns `400 INVALID_REQUEST`, and a credit that would take the balance past that returns `422 AM02`. Repeating an identical request with the same idempotency key returns `200` and does not apply the leg again; changing the request with that key returns `409 IDEMPOTENCY_CONFLICT`. Business rejections are returned with `422` and remain available through the status endpoint.
+
+Every reply has the header `FinSim-Store-Id`. The ledger lives in memory, so each start makes a new ID, and FinSim does not take a `404` from a new ledger as proof that an earlier payment never arrived.

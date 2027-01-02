@@ -117,6 +117,7 @@ describe("the Cards view in Demo Mode (#213)", () => {
     await user.click(screen.getAllByRole("button", { name: "Cards" })[0]);
 
     await screen.findByText("CAPTURED");
+    await waitFor(() => expect(timeline()).toHaveLength(3));
     expect(screen.queryByText(/blocked/)).toBeNull();
     expect(timeline().map(([, ...cells]) => cells)).toEqual([
       ["Authorized USD 100.00", "1,000.00", "100.00", "900.00"],
@@ -139,6 +140,8 @@ describe("the Cards view in Demo Mode (#213)", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Resolve Transfer" })).toBeNull());
     await user.click(screen.getAllByRole("button", { name: "Cards" })[0]);
     await screen.findByText("EXPIRED");
+    // The timeline also waits for the settled capture, which is read on its own.
+    await waitFor(() => expect(timeline()).toHaveLength(4));
     const [, , resolved, expired] = timeline();
     expect(resolved[1]).toContain("resolved, COMPLETED");
     expect(expired[1]).toBe("Expired, released USD 60.00");
@@ -176,10 +179,13 @@ describe("the Cards view in Demo Mode (#213)", () => {
 });
 
 describe("the Cards view on the Live API (#213)", () => {
-  /** A server with one hold. `lose` applies the next change of that path and loses its answer. */
+  /**
+   * A server with one hold. `lose` applies the next change of that path and loses its answer; `delay` loses it too,
+   * and applies the change only with `arrive`.
+   */
   function serve({ controlEnabled = true } = {}) {
     const posts: { path: string; key: string | null; body: unknown }[] = [];
-    const server = { posts, lose: "", controlEnabled, clockIsDown: false };
+    const server = { posts, lose: "", delay: "", arrive: () => {}, controlEnabled, clockIsDown: false };
     const bank = (id: string) => ({
       id, name: id, type: "BANK", baseUrl: "http://bank", status: "ACTIVE", provenance: "SYNTHETIC",
       capabilities: ["ACCOUNT_DEBIT", "ACCOUNT_CREDIT", "STATUS_QUERY"],
@@ -192,7 +198,23 @@ describe("the Cards view on the Live API (#213)", () => {
       remainingHold: "100.00000000", expiresAt: "2026-01-01T02:00:00.123456Z",
       captureTransferIds: [], provenance: "SYNTHETIC",
     };
-    const answer = (path: string): unknown => {
+    const captures = new Map<string | null, AuthorizationResponse>();
+    const capture = (key: string | null, amount: string) => {
+      const known = captures.get(key);
+      if (known) return known;
+      const count = hold.captureTransferIds.length;
+      const captureTransferId = count === 0 ? "tx-live" : `tx-live-${count + 1}`;
+      const captured = Number(hold.capturedAmount) + Number(amount);
+      hold = {
+        ...hold, state: "PARTIALLY_CAPTURED", capturedAmount: captured.toFixed(8),
+        remainingHold: (100 - captured).toFixed(8),
+        captureTransferIds: [...hold.captureTransferIds, captureTransferId],
+      };
+      const made = { ...hold, captureTransferId, captureTransferState: "COMPLETED" as const };
+      captures.set(key, made);
+      return made;
+    };
+    const answer = (path: string, key: string | null, body?: { amount: string }): unknown => {
       if (path.endsWith("/directory")) {
         return { networkId: "sandbox", name: "Sandbox", currencies: ["USD"], participants: [bank("bank-a"), bank("bank-b")] };
       }
@@ -203,34 +225,34 @@ describe("the Cards view on the Live API (#213)", () => {
         return { virtualNow: "2026-01-01T00:00:00Z", baseline: "2026-01-01T00:00:00Z", pendingEvents: 1, controlEnabled: server.controlEnabled };
       }
       if (path.endsWith("/capture")) {
-        hold = {
-          ...hold, state: "PARTIALLY_CAPTURED", capturedAmount: "40.00000000",
-          remainingHold: "60.00000000", captureTransferIds: ["tx-live"],
-        };
-        return { ...hold, captureTransferId: "tx-live", captureTransferState: "COMPLETED" };
+        return capture(key, body!.amount);
       }
       if (path.startsWith("/api/v1/authorizations")) return hold;
       return { status: "UP" };
     };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), "http://localhost").pathname;
-      if (init?.method === "POST") {
-        const key = new Headers(init.headers).get("Idempotency-Key");
-        posts.push({ path, key, body: init.body && JSON.parse(String(init.body)) });
-      }
+      const key = new Headers(init?.headers).get("Idempotency-Key");
+      const sent = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (init?.method === "POST") posts.push({ path, key, body: sent });
       const isDenied = path.endsWith("/clock/advance") && !server.controlEnabled;
       if (isDenied || (path === "/api/v1/clock" && server.clockIsDown)) {
         const code = isDenied ? "SIMULATION_CONTROL_DISABLED" : "UNAVAILABLE";
         return new Response(JSON.stringify({ code, message: code }), { status: isDenied ? 403 : 503 });
       }
-      const body = answer(path);
+      if (init?.method === "POST" && server.delay && path.endsWith(server.delay)) {
+        server.delay = "";
+        server.arrive = () => void answer(path, key, sent);
+        throw new TypeError("timed out");
+      }
+      const body = answer(path, key, sent);
       if (init?.method === "POST" && server.lose && path.endsWith(server.lose)) {
         server.lose = "";
         throw new TypeError("connection lost");
       }
       return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
     }));
-    return server;
+    return Object.assign(server, { captureElsewhere: (amount: string) => void capture("another client", amount) });
   }
 
   it("shows a hold without balances, and locks the clock where the server does", async () => {
@@ -280,6 +302,25 @@ describe("the Cards view on the Live API (#213)", () => {
     expect(third).not.toBe(first);
   });
 
+  it("keeps the key of a lost authorization over a change of another hold", async () => {
+    const server = serve();
+    const user = open("live");
+    await press(user, "Authorize");
+    await panel();
+    server.lose = "/authorizations";
+    await press(user, "Authorize");
+    await screen.findByRole("alert");
+    await press(user, "Capture part");
+    await screen.findByText("PARTIALLY_CAPTURED");
+    for (const count of [4, 5]) {
+      await press(user, "Authorize");
+      await waitFor(() => expect(server.posts).toHaveLength(count));
+    }
+    const [, lost, , again, next] = server.posts.map(({ key }) => key);
+    expect(again).toBe(lost);
+    expect(next).not.toBe(lost);
+  });
+
   it("shows a capture whose answer was lost once the server tells of it", async () => {
     const server = serve();
     const user = open("live");
@@ -290,5 +331,66 @@ describe("the Cards view on the Live API (#213)", () => {
     await waitFor(() =>
       expect(timeline()[1]).toEqual(["–", "Capture: COMPLETEDTrace of tx-live"]),
     );
+
+    // The timeline can't tell whose capture that is, so the same request asks for its own answer first.
+    await press(user, "Capture part");
+    expect(await screen.findByText(/had been made already, so nothing was captured now/)).toBeVisible();
+    expect(timeline().map(([, what]) => what).slice(1)).toEqual(["Capture of USD 40.00: COMPLETEDTrace of tx-live"]);
+
+    await press(user, "Capture part");
+    await waitFor(() => expect(timeline()).toHaveLength(3));
+    const [, lost, again, next] = server.posts.map(({ key }) => key);
+    expect(again).toBe(lost);
+    expect(next).not.toBe(lost);
+    expect(shownAmounts("This hold")).toEqual(["USD 100.00", "USD 80.00", "USD 0.00", "USD 20.00"]);
+  });
+
+  const captureAmount = async (user: ReturnType<typeof userEvent.setup>, amount: string) => {
+    const field = await screen.findByLabelText("Amount to capture, USD");
+    await waitFor(() => expect(field).toBeEnabled());
+    await user.clear(field);
+    await user.type(field, amount);
+    await press(user, "Capture part");
+  };
+
+  it.each(["lose", "delay"] as const)("keeps the key of a capture over another one of the same hold (%s)", async (fault) => {
+    const server = serve();
+    const user = open("live");
+    await press(user, "Authorize");
+    server[fault] = "/capture";
+    await captureAmount(user, "25.00");
+    await screen.findByRole("alert");
+    await captureAmount(user, "10.00");
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await captureAmount(user, "25");
+    await waitFor(() => expect(server.posts).toHaveLength(4));
+    server.arrive();
+
+    await waitFor(() =>
+      expect(shownAmounts("This hold")).toEqual(["USD 100.00", "USD 35.00", "USD 0.00", "USD 65.00"]),
+    );
+    const [, first, other, again] = server.posts.map(({ key }) => key);
+    expect(again).toBe(first);
+    expect(other).not.toBe(first);
+    expect(timeline()).toHaveLength(3);
+  });
+
+  it("keeps the key of a capture when the hold shows one of another client", async () => {
+    const server = serve();
+    const user = open("live");
+    await press(user, "Authorize");
+    await panel();
+    server.delay = "/capture";
+    server.captureElsewhere("5.00");
+    await press(user, "Capture part");
+    await waitFor(() => expect(timeline()).toHaveLength(2));
+    await press(user, "Capture part");
+    server.arrive();
+
+    await waitFor(() =>
+      expect(shownAmounts("This hold")).toEqual(["USD 100.00", "USD 45.00", "USD 0.00", "USD 55.00"]),
+    );
+    expect(server.posts).toHaveLength(3);
+    expect(server.posts[2].key).toBe(server.posts[1].key);
   });
 });

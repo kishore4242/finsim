@@ -19,6 +19,7 @@ import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.constraints.IntRange;
@@ -161,6 +162,11 @@ class TransferReplayPropertyTest {
     public PaymentCallOutcome applyLeg(String baseUrl, String key, LegRequestPayload leg) {
       legs.add(leg);
       return PaymentCallOutcome.completed(key);
+    }
+
+    @Override
+    public String storeId(String baseUrl, Supplier<String> lastSaved) {
+      return null;
     }
 
     void assertSinglePayment(String id, BigDecimal amount) {

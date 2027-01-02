@@ -9,7 +9,10 @@ import io.github.mhnuk2007.finsim.sim.SimulationLifecycleExceptions.SnapshotNotF
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SimulationErrorResponse;
 import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.InvalidSimulationRequestException;
 import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SimulationControlDisabledException;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SimulationException;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SnapshotLimitReachedException;
 import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SnapshotReconciliationRequiredException;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SnapshotRetiredException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -62,9 +65,18 @@ public class SimulationExceptionHandler {
                 ApiErrorCode.SNAPSHOT_INTEGRITY_FAILED.code(), ex.getMessage()));
   }
 
-  @ExceptionHandler(SnapshotReconciliationRequiredException.class)
-  public ResponseEntity<SimulationErrorResponse> handlePendingCapture(
-      SnapshotReconciliationRequiredException ex) {
+  @ExceptionHandler(SnapshotRetiredException.class)
+  public ResponseEntity<SimulationErrorResponse> handleSnapshotRetired(
+      SnapshotRetiredException ex) {
+    return ResponseEntity.status(HttpStatus.GONE)
+        .body(new SimulationErrorResponse(ex.code(), ex.getMessage()));
+  }
+
+  @ExceptionHandler({
+    SnapshotReconciliationRequiredException.class,
+    SnapshotLimitReachedException.class
+  })
+  public ResponseEntity<SimulationErrorResponse> handleCaptureConflict(SimulationException ex) {
     return ResponseEntity.status(HttpStatus.CONFLICT)
         .body(new SimulationErrorResponse(ex.code(), ex.getMessage()));
   }

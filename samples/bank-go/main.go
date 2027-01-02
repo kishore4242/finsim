@@ -67,6 +67,7 @@ func NewHandler(bank *Bank) http.Handler {
 	})
 	// Anything else gets the contract's error shape instead of Go's plain text.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("FinSim-Store-Id", bank.storeID)
 		_, pattern := mux.Handler(r)
 		if pattern == "" {
 			status, code := 404, "NOT_FOUND"

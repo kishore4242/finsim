@@ -10,11 +10,16 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 import com.sun.net.httpserver.HttpServer;
+import io.github.mhnuk2007.finsim.core.Emitter;
+import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.AtmCallOutcome;
+import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.AtmCallStatus;
+import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.AtmDispenseRequestPayload;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.CallStatus;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.LegRequestPayload;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.MoneyPayload;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.PaymentCallOutcome;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -23,12 +28,15 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
@@ -50,6 +58,23 @@ class ParticipantClientTest {
     restClientBuilder = RestClient.builder();
     mockServer = MockRestServiceServer.bindTo(restClientBuilder).build();
     client = new ParticipantClient(restClientBuilder.build());
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "120, USD, 120.00",
+    "120.0, USD, 120.00",
+    "120.00000000, USD, 120.00",
+    "0.12345678, USD, 0.12345678",
+    "120.00, JPY, 120",
+    "1E+2, JPY, 100",
+    "1.5, KWD, 1.500",
+    "7.00000000, ABC, 7.00",
+    "0.00000000, USD, 0.00"
+  })
+  void anAmountIsAlwaysWrittenTheSameWay(String amount, String currency, String text) {
+    assertThat(MoneyPayload.of(new BigDecimal(amount), currency))
+        .isEqualTo(new MoneyPayload(text, currency));
   }
 
   private static LegRequestPayload leg(String transactionId) {
@@ -125,6 +150,34 @@ class ParticipantClientTest {
   }
 
   @Test
+  void aConflictDoesNotTellWhetherTheRequestWasApplied() {
+    for (String path : List.of("payments", "atm/dispenses")) {
+      mockServer
+          .expect(requestTo("http://localhost:9001/finsim/v1/" + path))
+          .andRespond(
+              withStatus(HttpStatus.CONFLICT)
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .body("{\"code\": \"IDEMPOTENCY_CONFLICT\", \"message\": \"Other request\"}"));
+    }
+
+    PaymentCallOutcome leg =
+        client.applyLeg("http://localhost:9001", "idemp-key-409", leg("tx-409"));
+    AtmCallOutcome dispense =
+        client.dispenseCash(
+            "http://localhost:9001",
+            "idemp-key-409",
+            new AtmDispenseRequestPayload(
+                "tx-409", "atm-1", new MoneyPayload("10.00", "USD"), "REF-409", "SYNTHETIC"));
+
+    assertThat(leg.status()).isEqualTo(CallStatus.TIMED_OUT);
+    assertThat(leg.needsReview()).isTrue();
+    assertThat(leg.errorMessage()).contains("Other request");
+    assertThat(dispense.status()).isEqualTo(AtmCallStatus.TIMED_OUT);
+    assertThat(dispense.needsReview()).isTrue();
+    mockServer.verify();
+  }
+
+  @Test
   @DisplayName("HTTP 200/201 with COMPLETED is classified as COMPLETED")
   void http200ClassifiedAsCompleted() {
     mockServer
@@ -192,7 +245,8 @@ class ParticipantClientTest {
 
   @Test
   @DisplayName(
-      "Issue #116: HTTP 200 with application status REJECTED is classified as REJECTED with reasonCode")
+      "Issue #116: HTTP 200 with application status REJECTED is classified as REJECTED with"
+          + " reasonCode")
   void http200WithRejectedClassifiedAsRejected() {
     mockServer
         .expect(requestTo("http://localhost:9001/finsim/v1/payments"))
@@ -253,6 +307,7 @@ class ParticipantClientTest {
 
     assertThat(outcome.status()).isEqualTo(CallStatus.REJECTED);
     assertThat(outcome.reasonCode()).isEqualTo("ROUTING_ERROR");
+    assertThat(outcome.emittedBy()).isEqualTo(Emitter.FINSIM);
     assertThat(outcome.errorMessage()).contains("link-local or metadata address is not allowed");
     // Verify no HTTP call was dispatched to mockServer
     mockServer.verify();
@@ -264,7 +319,8 @@ class ParticipantClientTest {
 
   @Test
   @DisplayName(
-      "Issue #128 / #146: In production (allowPrivateAddresses=false), private/loopback addresses are rejected in both applyLeg and queryLegStatus")
+      "Issue #128 / #146: In production (allowPrivateAddresses=false), private/loopback addresses"
+          + " are rejected in both applyLeg and queryLegStatus")
   void privateAddressesBlockedInProduction() {
     ParticipantClient prodClient = new ParticipantClient(restClientBuilder.build(), false);
 
@@ -288,7 +344,8 @@ class ParticipantClientTest {
 
   @Test
   @DisplayName(
-      "Issue #137: In production (allowPrivateAddresses=false), IPv6 ULA (fc00::/7) and CGNAT (100.64.0.0/10) are rejected")
+      "Issue #137: In production (allowPrivateAddresses=false), IPv6 ULA (fc00::/7) and CGNAT"
+          + " (100.64.0.0/10) are rejected")
   void ipv6UlaAndCgnatBlockedInProduction() {
     ParticipantClient prodClient = new ParticipantClient(restClientBuilder.build(), false);
     LegRequestPayload request =
@@ -318,7 +375,8 @@ class ParticipantClientTest {
 
   @Test
   @DisplayName(
-      "Issue #136: Whitelisted internalHosts are permitted in strict mode while link-local metadata and non-whitelisted internal hosts remain blocked")
+      "Issue #136: Whitelisted internalHosts are permitted in strict mode while link-local metadata"
+          + " and non-whitelisted internal hosts remain blocked")
   void internalHostsWhitelistAllowsDockerServicesWithoutWeakeningMetadataOrPrivateSsrf() {
     ParticipantClient prodWithWhitelist =
         new ParticipantClient(restClientBuilder.build(), false, List.of("bank-a", "bank-b")) {
@@ -384,7 +442,8 @@ class ParticipantClientTest {
   @ParameterizedTest
   @ValueSource(ints = {301, 302, 303, 307, 308})
   @DisplayName(
-      "Issue #188: GET redirect is never followed over a real socket and is not read as 'no record'")
+      "Issue #188: GET redirect is never followed over a real socket and is not read as 'no"
+          + " record'")
   void getRedirectIsNotFollowedOverRealSocket(int redirectStatus) throws Exception {
     RedirectFixture fixture = RedirectFixture.start(redirectStatus);
     try {
@@ -559,6 +618,240 @@ class ParticipantClientTest {
     mockServer.verify();
   }
 
+  private void expectHealth(HttpStatus status, String storeId) {
+    HttpHeaders headers = new HttpHeaders();
+    if (storeId != null) {
+      headers.add("FinSim-Store-Id", storeId);
+    }
+    mockServer
+        .expect(requestTo("http://localhost:9001/finsim/v1/institution/health"))
+        .andRespond(withStatus(status).headers(headers));
+  }
+
+  private void expectMissingLeg(String storeId) {
+    expectMissing("http://localhost:9001/finsim/v1/payments/tx-563?leg=DEBIT", storeId);
+  }
+
+  private void expectMissing(String url, String storeId) {
+    HttpHeaders headers = new HttpHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+    if (storeId != null) {
+      headers.add("FinSim-Store-Id", storeId);
+    }
+    mockServer
+        .expect(requestTo(url))
+        .andRespond(
+            withStatus(HttpStatus.NOT_FOUND)
+                .headers(headers)
+                .body(
+                    """
+                    {"code":"LEG_NOT_FOUND","message":"No such leg"}
+                    """));
+  }
+
+  @Test
+  void theStoreIdIsAskedForOnceAndFollowsEveryReply() {
+    expectHealth(HttpStatus.OK, "store-1");
+    expectMissingLeg("store-2");
+    expectMissingLeg(null);
+
+    assertThat(storeId(client, "http://localhost:9001")).isEqualTo("store-1");
+    assertThat(storeId(client, "http://localhost:9001/")).isEqualTo("store-1");
+    assertThat(client.queryLegStatus("http://localhost:9001", "tx-563", "DEBIT")).isEmpty();
+    assertThat(storeId(client, "http://localhost:9001")).isEqualTo("store-2");
+    // A participant that stops sending its ID is not one that never had any.
+    assertThat(client.queryLegStatus("http://localhost:9001", "tx-563", "DEBIT")).isEmpty();
+    assertThat(storeId(client, "http://localhost:9001")).isEqualTo("store-2");
+    mockServer.verify();
+  }
+
+  private static String storeId(ParticipantClient client, String baseUrl) {
+    return client.storeId(baseUrl, () -> null);
+  }
+
+  @Test
+  void aLateReplyOfAnEarlierStoreDoesNotReplaceTheNewId() {
+    mockServer
+        .expect(requestTo("http://localhost:9001/finsim/v1/institution/health"))
+        .andRespond(
+            request -> {
+              // The store that replaced this one answers a later call first.
+              assertThat(client.queryLegStatus("http://localhost:9001", "tx-563", "DEBIT"))
+                  .isEmpty();
+              return withStatus(HttpStatus.OK)
+                  .header("FinSim-Store-Id", "store-1")
+                  .createResponse(request);
+            });
+    expectMissingLeg("store-2");
+
+    assertThat(storeId(client, "http://localhost:9001")).isEqualTo("store-2");
+    mockServer.verify();
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = HttpStatus.class,
+      names = {"OK", "SERVICE_UNAVAILABLE"})
+  void afterAStartTheSavedStoreIdIsUsedIfTheParticipantSendsNone(HttpStatus status) {
+    expectHealth(status, null);
+    expectMissingLeg("store-2");
+
+    assertThat(client.storeId("http://localhost:9001", () -> "store-1")).isEqualTo("store-1");
+    assertThat(client.storeId("http://localhost:9001", () -> "not asked again"))
+        .isEqualTo("store-1");
+    assertThat(client.queryLegStatus("http://localhost:9001", "tx-563", "DEBIT")).isEmpty();
+    assertThat(storeId(client, "http://localhost:9001")).isEqualTo("store-2");
+    mockServer.verify();
+  }
+
+  @Test
+  void everyReplyKeepsTheStoreIdOfItsHeader() {
+    String body =
+        """
+        {"transactionId":"tx-563","direction":"CREDIT","status":"COMPLETED",
+         "participantReference":"ref-1","provenance":"SYNTHETIC","storeId":"from the body"}
+        """;
+    mockServer
+        .expect(requestTo("http://localhost:9001/finsim/v1/payments"))
+        .andRespond(
+            withStatus(HttpStatus.CREATED)
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("FinSim-Store-Id", "store-1")
+                .body(body));
+    mockServer
+        .expect(requestTo("http://localhost:9001/finsim/v1/payments"))
+        .andRespond(
+            withStatus(HttpStatus.UNPROCESSABLE_ENTITY)
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("FinSim-Store-Id", "store-1")
+                .body("{\"code\":\"AC04\",\"message\":\"Closed\"}"));
+    mockServer
+        .expect(requestTo("http://localhost:9001/finsim/v1/payments/tx-563?leg=CREDIT"))
+        .andRespond(
+            withStatus(HttpStatus.OK)
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("FinSim-Store-Id", "store-2")
+                .body(body));
+    mockServer
+        .expect(requestTo("http://localhost:9001/finsim/v1/payments/tx-563?leg=CREDIT"))
+        .andRespond(withStatus(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON).body(body));
+    assertThat(client.applyLeg("http://localhost:9001", "tx-563-credit", leg("tx-563")).storeId())
+        .isEqualTo("store-1");
+    assertThat(client.applyLeg("http://localhost:9001", "tx-563-credit", leg("tx-563")).storeId())
+        .isEqualTo("store-1");
+    assertThat(
+            client
+                .queryLegStatus("http://localhost:9001", "tx-563", "CREDIT", "store-1")
+                .orElseThrow()
+                .storeId())
+        .isEqualTo("store-2");
+    assertThat(
+            client
+                .queryLegStatus("http://localhost:9001", "tx-563", "CREDIT", "store-1")
+                .orElseThrow()
+                .storeId())
+        .isNull();
+    mockServer.verify();
+  }
+
+  @Test
+  void twoStoreIdsInOneReplyAreNone() {
+    HttpHeaders headers = new HttpHeaders();
+    headers.addAll("FinSim-Store-Id", List.of("store-1", "store-2"));
+    mockServer
+        .expect(requestTo("http://localhost:9001/finsim/v1/institution/health"))
+        .andRespond(withStatus(HttpStatus.OK).headers(headers));
+
+    assertThat(storeId(client, "http://localhost:9001")).isNull();
+    mockServer.verify();
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      value = {
+        "OK, NULL",
+        "OK, two words",
+        "OK, 'store-1,store-2'",
+        "OK, ''",
+        "SERVICE_UNAVAILABLE, NULL"
+      },
+      nullValues = "NULL")
+  void aParticipantWithoutAUsableStoreIdIsAskedOnlyOnce(HttpStatus status, String storeId) {
+    expectHealth(status, storeId);
+
+    assertThat(storeId(client, "http://localhost:9001")).isNull();
+    assertThat(storeId(client, "http://localhost:9001")).isNull();
+    mockServer.verify();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"two words", "store-1,store-2", ""})
+  void withAnInvalidStoreIdAMissingLegProvesNothing(String invalid) {
+    String dispense = "http://localhost:9005/finsim/v1/atm/dispenses/tx-563";
+    expectMissingLeg(invalid);
+    expectMissing(dispense, invalid);
+    expectHealth(HttpStatus.OK, invalid);
+
+    for (ThrowingCallable lookup :
+        List.<ThrowingCallable>of(
+            () -> client.queryLegStatus("http://localhost:9001", "tx-563", "DEBIT"),
+            () -> client.queryAtmDispenseStatus("http://localhost:9005", "tx-563"),
+            () -> client.requireStoreNow("http://localhost:9001", null))) {
+      assertThatThrownBy(lookup)
+          .isInstanceOf(ParticipantClient.ReplacedStoreException.class)
+          .hasMessageContaining("sent with an invalid ID now");
+    }
+    mockServer.verify();
+  }
+
+  @Test
+  void aStoreIdHasAtMost64Characters() {
+    expectHealth(HttpStatus.OK, "s".repeat(64));
+    assertThat(storeId(client, "http://localhost:9001")).isEqualTo("s".repeat(64));
+
+    mockServer.reset();
+    expectHealth(HttpStatus.OK, "s".repeat(65));
+    assertThat(storeId(new ParticipantClient(restClientBuilder.build()), "http://localhost:9001"))
+        .isNull();
+  }
+
+  @Test
+  void aLegIsAbsentOnlyInTheStoreKnownBeforeTheDebit() {
+    expectMissingLeg("store-1");
+    expectMissingLeg("store-2");
+    expectMissingLeg(null);
+
+    assertThat(client.queryLegStatus("http://localhost:9001", "tx-563", "DEBIT", "store-1"))
+        .isEmpty();
+    for (String now : List.of("store-2", "without a usable ID")) {
+      assertThatThrownBy(
+              () -> client.queryLegStatus("http://localhost:9001", "tx-563", "DEBIT", "store-1"))
+          .isInstanceOf(ParticipantClient.ReplacedStoreException.class)
+          .hasMessageContaining("store-1")
+          .hasMessageContaining(now);
+    }
+    mockServer.verify();
+  }
+
+  @Test
+  void aDispenseIsAbsentOnlyInTheStoreKnownBeforeTheDebit() {
+    String url = "http://localhost:9005/finsim/v1/atm/dispenses/tx-563";
+    expectMissing(url, "store-1");
+    expectMissing(url, "store-2");
+    expectMissing(url, null);
+
+    assertThat(client.queryAtmDispenseStatus("http://localhost:9005", "tx-563", "store-1"))
+        .isEmpty();
+    for (String now : List.of("store-2", "without a usable ID")) {
+      assertThatThrownBy(
+              () -> client.queryAtmDispenseStatus("http://localhost:9005", "tx-563", "store-1"))
+          .isInstanceOf(ParticipantClient.ReplacedStoreException.class)
+          .hasMessageContaining("store-1")
+          .hasMessageContaining(now);
+    }
+    mockServer.verify();
+  }
+
   @Test
   @DisplayName(
       "Issue #188: DNS resolution failure fails closed (TIMED_OUT) without dispatching a request")
@@ -633,7 +926,8 @@ class ParticipantClientTest {
 
   @Test
   @DisplayName(
-      "Issue #338: queryAtmDispenseStatus rejects empty 2xx, unrelated 404, malformed JSON, and mismatched identity/amounts")
+      "Issue #338: queryAtmDispenseStatus rejects empty 2xx, unrelated 404, malformed JSON, and"
+          + " mismatched identity/amounts")
   void queryAtmDispenseStatusRejectsInconclusiveAndMismatchedReplies() {
     String url = "http://localhost:9005/finsim/v1/atm/dispenses/tx-atm-338";
 
@@ -676,15 +970,20 @@ class ParticipantClientTest {
     for (String badJson :
         List.of(
             """
-            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"wrong-tx","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"SYNTHETIC"}""",
+            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"wrong-tx","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"SYNTHETIC"}\
+            """,
             """
-            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"SYNTHETIC"}""",
+            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"SYNTHETIC"}\
+            """,
             """
-            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"LIVE"}""",
+            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"LIVE"}\
+            """,
             """
-            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"150.00","unfulfilledAmount":"100.00","status":"PARTIALLY_DISPENSED","provenance":"SYNTHETIC"}""",
+            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"150.00","unfulfilledAmount":"100.00","status":"PARTIALLY_DISPENSED","provenance":"SYNTHETIC"}\
+            """,
             """
-            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"0.00","unfulfilledAmount":"200.00","status":"UNKNOWN","provenance":"SYNTHETIC"}""")) {
+            {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"0.00","unfulfilledAmount":"200.00","status":"UNKNOWN","provenance":"SYNTHETIC"}\
+            """)) {
       mockServer
           .expect(requestTo(url))
           .andRespond(withSuccess(badJson, MediaType.APPLICATION_JSON));
@@ -718,7 +1017,8 @@ class ParticipantClientTest {
         .andRespond(
             withSuccess(
                 """
-                {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"SYNTHETIC"}""",
+                {"eventType":"DISPENSE_STATUS_CONFIRMED","terminalId":"atm-01","transactionId":"tx-atm-338","currency":"USD","requestedAmount":"200.00","dispensedAmount":"200.00","unfulfilledAmount":"0.00","status":"DISPENSED","provenance":"SYNTHETIC"}\
+                """,
                 MediaType.APPLICATION_JSON));
     var valid = client.queryAtmDispenseStatus("http://localhost:9005", "tx-atm-338");
     assertThat(valid).isPresent();

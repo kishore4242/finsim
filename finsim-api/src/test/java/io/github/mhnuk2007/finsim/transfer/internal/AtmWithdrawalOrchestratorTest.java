@@ -17,6 +17,7 @@ import io.github.mhnuk2007.finsim.core.AccountRef;
 import io.github.mhnuk2007.finsim.core.Money;
 import io.github.mhnuk2007.finsim.core.PendingAction;
 import io.github.mhnuk2007.finsim.core.Provenance;
+import io.github.mhnuk2007.finsim.core.StageOutcome;
 import io.github.mhnuk2007.finsim.core.Transfer;
 import io.github.mhnuk2007.finsim.core.TransferState;
 import io.github.mhnuk2007.finsim.faults.FaultService;
@@ -60,6 +61,13 @@ class AtmWithdrawalOrchestratorTest {
     registry = mock(Registry.class);
     participantClient = mock(ParticipantClient.class);
     persistenceHelper = mock(TransferPersistenceHelper.class);
+    doAnswer(
+            call -> {
+              call.getArgument(1, Runnable.class).run();
+              return null;
+            })
+        .when(persistenceHelper)
+        .persistTransfer(any(), any());
     withdrawalRepository = mock(AtmWithdrawalRepository.class);
     traceRecorder = mock(TransferTraceRecorder.class);
     doAnswer(
@@ -449,6 +457,47 @@ class AtmWithdrawalOrchestratorTest {
     verify(participantClient, times(1))
         .applyLeg(eq("http://bank-a:9001"), eq(w404.getAdjustmentIdempotencyKey()), any());
     verify(participantClient, never()).dispenseCash(any(), any(), any());
+  }
+
+  @Test
+  @DisplayName("A compensation that FinSim itself did not send to the bank can still be sent")
+  void aCompensationRefusedByFinSimIsSentLater() {
+    when(faultService.evaluateOutboundCall(any(), any())).thenReturn(FaultDecision.none());
+    String txId = "tx-atm-563-routing";
+    Transfer transfer = unknownAtmTransfer(txId, PendingAction.COMPENSATE_UNFULFILLED, "200.00");
+    AtmWithdrawalEntity withdrawal =
+        AtmWithdrawalEntity.initiate(txId, "atm-01", new BigDecimal("200.00"), "USD", NOW);
+    withdrawal.recordOutcome(
+        "PARTIALLY_DISPENSED", new BigDecimal("80.00"), new BigDecimal("120.00"), null, NOW);
+    when(participantClient.applyLeg(any(), any(), any()))
+        .thenReturn(ParticipantClient.PaymentCallOutcome.notSent("Address not allowed"))
+        .thenReturn(ParticipantClient.PaymentCallOutcome.completed("adj-120"));
+
+    assertThat(orchestrator.resolve(transfer, withdrawal).isNeedsManualReview()).isTrue();
+    assertThat(orchestrator.resolve(transfer, withdrawal).getState())
+        .isEqualTo(TransferState.COMPLETED);
+  }
+
+  @Test
+  @DisplayName("A rejection that an earlier version saved counts as the bank's, whatever its code")
+  void aRejectionOfAnEarlierVersionStopsTheCompensation() {
+    String txId = "tx-atm-563-earlier";
+    Transfer transfer = unknownAtmTransfer(txId, PendingAction.COMPENSATE_UNFULFILLED, "200.00");
+    transfer.recordStage(
+        "compensate_unfulfilled",
+        StageOutcome.FAILED,
+        "[reasonCode=ROUTING_ERROR] Issuing bank rejected compensating credit (Refused)",
+        NOW);
+    AtmWithdrawalEntity withdrawal =
+        AtmWithdrawalEntity.initiate(txId, "atm-01", new BigDecimal("200.00"), "USD", NOW);
+    withdrawal.recordOutcome(
+        "PARTIALLY_DISPENSED", new BigDecimal("80.00"), new BigDecimal("120.00"), null, NOW);
+
+    Transfer resolved = orchestrator.resolve(transfer, withdrawal);
+
+    assertThat(resolved.getState()).isEqualTo(TransferState.UNKNOWN);
+    assertThat(resolved.isNeedsManualReview()).isTrue();
+    verify(participantClient, never()).applyLeg(any(), any(), any());
   }
 
   private static Transfer unknownAtmTransfer(

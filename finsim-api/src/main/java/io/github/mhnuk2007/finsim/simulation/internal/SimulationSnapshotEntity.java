@@ -40,6 +40,9 @@ public class SimulationSnapshotEntity {
   @Column(name = "created_at", nullable = false, updatable = false)
   private Instant createdAt;
 
+  @Column(name = "retired_at")
+  private Instant retiredAt;
+
   protected SimulationSnapshotEntity() {}
 
   public SimulationSnapshotEntity(
@@ -97,5 +100,10 @@ public class SimulationSnapshotEntity {
 
   public Instant getCreatedAt() {
     return createdAt;
+  }
+
+  /** When the snapshot was retired, or null. */
+  public Instant getRetiredAt() {
+    return retiredAt;
   }
 }

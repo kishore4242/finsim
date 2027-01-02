@@ -1,6 +1,7 @@
 package io.github.mhnuk2007.finsim.simulation.internal;
 
 import java.time.Instant;
+import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -30,4 +31,19 @@ public interface SimulationStateRepository extends JpaRepository<SimulationState
           """,
       nativeQuery = true)
   int finishPending(String bootId, String target, String outcome, Instant now);
+
+  @Modifying
+  @Query(
+      value =
+          """
+          INSERT INTO simulation_ended_runs (run_id, ended_by, ended_at)
+          VALUES (:runId, :endedBy, :now)
+          """,
+      nativeQuery = true)
+  void recordEnd(String runId, String endedBy, Instant now);
+
+  @Query(
+      value = "SELECT ended_by FROM simulation_ended_runs WHERE run_id = :runId",
+      nativeQuery = true)
+  Optional<String> findEnd(String runId);
 }

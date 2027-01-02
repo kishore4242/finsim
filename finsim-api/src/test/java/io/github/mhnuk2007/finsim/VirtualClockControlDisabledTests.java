@@ -87,6 +87,10 @@ class VirtualClockControlDisabledTests {
               .POST(BodyPublishers.noBody())
               .build(),
           HttpRequest.newBuilder(
+                  URI.create("http://localhost:" + port + "/api/v1/simulations/snapshots/snap-1"))
+              .DELETE()
+              .build(),
+          HttpRequest.newBuilder(
                   URI.create("http://localhost:" + port + "/api/v1/simulations/reset"))
               .POST(BodyPublishers.noBody())
               .build()

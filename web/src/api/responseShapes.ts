@@ -116,8 +116,21 @@ export const clockAdvanceShape = documentWith({
   drainedEvents: count,
 });
 
+export const snapshotShape = documentWith({
+  snapshotId: filledText,
+  name: text,
+  bootId: text,
+  virtualTimestamp: text,
+  restorable: flag,
+});
+
+export const transitionShape = documentWith({ simulationRunId: filledText, lifecycleStatus: text });
+
+const retentionShape = documentWith({ retained: count, limit: count });
+
 export const simulationStatusShape = documentWith({
   activeRunId: filledText,
   lifecycleStatus: text,
   draining: flag,
+  snapshots: (value) => value === undefined || retentionShape(value),
 });

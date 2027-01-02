@@ -335,9 +335,9 @@ The API begins a new run, as after any restart. The database brings history back
 | Fault rules | Cleared. Add the ones you need again |
 | Snapshots | Refused with `422 SNAPSHOT_INCOMPATIBLE`, since they belong to the old boot. Take new ones |
 | Virtual clock and scheduled callbacks | The clock starts at its baseline with nothing scheduled |
-| Open authorizations | The new run cannot access old holds (`404`). Reconcile the original authorization and participant records before considering a new authorization |
-| Idempotency keys | Valid in their own run only: an old key sends a **new** payment. Do not replay requests from before the restore |
-| Transfers that were `UNKNOWN` | Do not resolve them against banks that lost their memory. A bank that no longer knows the debit makes the transfer `REJECTED`, although the money had moved. Read the trace instead |
+| Open authorizations | Readable with the `simulationRunId` of their run, but capture and void answer `409 SIMULATION_RUN_ENDED`. Reconcile the original authorization and participant records before considering a new authorization |
+| Idempotency keys | Valid in their own run only: an old key sends a **new** payment. Do not replay requests from before the restore. A client that keeps the run ID together with the key and sends it as `FinSim-Simulation-Run` gets `409 SIMULATION_RUN_ENDED` with `runEndedBy: RECOVERY` instead |
+| Transfers that were `UNKNOWN` | Check the trace and reconcile the original participant records. Do not call Resolve against a bank that lost its history. For bank transfers with a saved [store ID](contract-v1.md#store-id), a missing debit with a changed, absent or invalid ID leaves the transfer `UNKNOWN` for manual review. The same holds for a bank that has never supplied an ID, since the run of the transfer has ended. |
 | Sample banks and ATM | Start with their fixtures. A bank of your own keeps what it stores itself |
 
-Review the [restore drill results](restore-drill.md) and [recovery checks](restore-drill.md#before-resuming-payments) before resuming payments. [#563](https://github.com/mhnuk2007/finsim/issues/563) tracks the remaining continuity checks.
+Review the [restore drill results](restore-drill.md) and [recovery checks](restore-drill.md#before-resuming-payments) before resuming payments.

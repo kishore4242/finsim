@@ -1,4 +1,4 @@
-import type { SimulationStatus, TransferResponse } from "@/api/types";
+import type { SimulationSnapshot, SimulationStatus, TransferResponse } from "@/api/types";
 
 const START = "2026-01-01T00:00:00Z";
 const BANKS = ["bank-a", "bank-b"].map((id) => ({
@@ -17,17 +17,31 @@ interface Answer {
   json: unknown;
 }
 
+const refuse = (status: number, code: string, message: string): Answer => ({ status, json: { code, message } });
+
 /**
  * The parts of a finsim-api that the Cockpit reads, for several clients at once. Each payment ends UNKNOWN,
  * so that Resolve is offered. The browser tests use it too: it imports types only.
  */
 export class FakeSimulation {
-  status: SimulationStatus = { activeRunId: "run-1", lifecycleStatus: "ACTIVE", draining: false };
+  status: SimulationStatus = {
+    activeRunId: "run-1",
+    lifecycleStatus: "ACTIVE",
+    bootId: "boot-1",
+    draining: false,
+  };
   statusIsDown = false;
   controlEnabled = true;
   clockIsDown = false;
+  /** Whether a restore breaks off after its commit, which only a reset ends. */
+  restoreFails = false;
   /** The requests that changed something, such as `POST /api/v1/transfers/tx-1/resolve`. */
   readonly changes: string[] = [];
+  /** Every snapshot ever taken. Those of another boot cannot be restored. */
+  readonly snapshots: Omit<SimulationSnapshot, "restorable">[] = [];
+  readonly retired = new Set<string>();
+  snapshotLimit = 100;
+  listIsDown = false;
   private readonly transfers = new Map<string, TransferResponse>();
   private readonly held: { matches: RegExp; release: () => void; wait: Promise<void> }[] = [];
 
@@ -74,18 +88,87 @@ export class FakeSimulation {
     };
   }
 
-  async answer(method: string, url: string): Promise<Answer> {
+  async answer(method: string, url: string, body?: string | null): Promise<Answer> {
     const { pathname, searchParams } = new URL(url, "http://localhost");
     const request = `${method} ${pathname}`;
     if (method !== "GET") this.changes.push(request);
     const wait = this.held.find(({ matches }) => matches.test(request))?.wait;
-    const answer = this.answerNow(request, searchParams);
+    const isControl = method !== "GET" && /^\/api\/v1\/(clock|simulations)\//.test(pathname);
+    const answer =
+      isControl && !this.controlEnabled
+        ? refuse(403, "SIMULATION_CONTROL_DISABLED", "Simulation control is disabled")
+        : this.answerNow(request, searchParams, body);
     await wait;
     return answer;
   }
 
-  private answerNow(request: string, query: URLSearchParams): Answer {
+  /** What `reset` and `restore` answer. Both also end a failed restore. */
+  private transition(): Answer {
+    this.startRun(`run-${Number(this.status.activeRunId.split("-")[1]) + 1}`);
+    this.status = { ...this.status, lifecycleStatus: "ACTIVE" };
+    const { activeRunId: simulationRunId, lifecycleStatus } = this.status;
+    return { status: 200, json: { simulationRunId, lifecycleStatus, virtualNow: START, durationMs: 1 } };
+  }
+
+  /** As the server lists them: those it can restore first, each part newest first. */
+  private listed(): SimulationSnapshot[] {
+    const all = this.snapshots
+      .filter(({ snapshotId }) => !this.retired.has(snapshotId))
+      .map((each) => ({ ...each, restorable: each.bootId === this.status.bootId }))
+      .reverse();
+    return [...all.filter((each) => each.restorable), ...all.filter((each) => !each.restorable)];
+  }
+
+  private retention() {
+    const retained = this.listed().filter(({ restorable }) => restorable).length;
+    return { retained, limit: this.snapshotLimit, oldestCreatedAt: retained > 0 ? START : null };
+  }
+
+  private retire(snapshotId: string): Answer {
+    if (!this.snapshots.some((each) => each.snapshotId === snapshotId)) {
+      return refuse(404, "SNAPSHOT_NOT_FOUND", `No snapshot ${snapshotId}`);
+    }
+    this.retired.add(snapshotId);
+    return { status: 204, json: undefined };
+  }
+
+  private capture(name: string): Answer {
+    const { activeRunId: sourceRunId, bootId } = this.status;
+    const isUnsettled = [...this.transfers.values()].some(
+      (transfer) => transfer.simulationRunId === sourceRunId && transfer.state === "UNKNOWN",
+    );
+    if (isUnsettled) return refuse(409, "RECONCILIATION_REQUIRED", "Resolve 1 unsettled transfer(s)");
+    if (this.retention().retained >= this.snapshotLimit) {
+      return refuse(409, "SNAPSHOT_LIMIT_REACHED", `The server holds ${this.snapshotLimit} snapshots`);
+    }
+    const snapshotId = `snap-${this.snapshots.length + 1}`;
+    const snapshot = { snapshotId, name, sourceRunId, bootId: bootId ?? "", virtualTimestamp: START };
+    this.snapshots.push(snapshot);
+    return { status: 201, json: { ...snapshot, restorable: true } };
+  }
+
+  private restore(snapshotId: string): Answer {
+    const snapshot = this.snapshots.find((each) => each.snapshotId === snapshotId);
+    if (!snapshot) return refuse(404, "SNAPSHOT_NOT_FOUND", `No snapshot ${snapshotId}`);
+    if (this.retired.has(snapshotId)) {
+      return refuse(410, "SNAPSHOT_RETIRED", `Snapshot ${snapshotId} was retired`);
+    }
+    if (snapshot.bootId !== this.status.bootId) {
+      return refuse(422, "SNAPSHOT_INCOMPATIBLE", "The snapshot is of an earlier boot");
+    }
+    if (this.restoreFails) {
+      this.status = { ...this.status, lifecycleStatus: "FAILED_RESTORE" };
+      return refuse(500, "SIMULATION_RESTORE_FAILED", "The restore broke off");
+    }
+    return this.transition();
+  }
+
+  private answerNow(request: string, query: URLSearchParams, body?: string | null): Answer {
     const ok = (json: unknown): Answer => ({ status: 200, json });
+    const [, snapshotId] = /^POST \/api\/v1\/simulations\/snapshots\/([^/]+)\/restore$/.exec(request) ?? [];
+    if (snapshotId) return this.restore(snapshotId);
+    const [, retiredId] = /^DELETE \/api\/v1\/simulations\/snapshots\/([^/]+)$/.exec(request) ?? [];
+    if (retiredId) return this.retire(retiredId);
     const [, transactionId, action] = /^\w+ \/api\/v1\/transfers\/([^/]+)\/?(\w*)$/.exec(request) ?? [];
     if (transactionId) {
       const transfer = this.transfers.get(transactionId);
@@ -103,16 +186,13 @@ export class FakeSimulation {
       case "GET /actuator/health":
         return ok({ status: "UP" });
       case "GET /api/v1/simulations/status":
-        return this.statusIsDown ? { status: 503, json: {} } : ok(this.status);
+        return this.statusIsDown ? { status: 503, json: {} } : ok({ ...this.status, snapshots: this.retention() });
+      case "GET /api/v1/simulations/snapshots":
+        return this.listIsDown ? { status: 503, json: {} } : ok(this.listed());
       case "POST /api/v1/simulations/reset":
-      case "POST /api/v1/simulations/snapshots/snap-1/restore":
-        this.startRun(`run-${Number(this.status.activeRunId.split("-")[1]) + 1}`);
-        return ok({
-          simulationRunId: this.status.activeRunId,
-          lifecycleStatus: "ACTIVE",
-          virtualNow: START,
-          durationMs: 1,
-        });
+        return this.transition();
+      case "POST /api/v1/simulations/snapshots":
+        return this.capture((JSON.parse(body ?? "{}") as { name: string }).name);
       case "GET /api/v1/networks":
         return ok([{ ...SANDBOX, id: "sandbox", memberIds: BANKS.map(({ id }) => id), provenance: "SYNTHETIC" }]);
       case "GET /api/v1/networks/sandbox/directory":
@@ -127,9 +207,6 @@ export class FakeSimulation {
         if (this.clockIsDown) return { status: 503, json: {} };
         return ok({ virtualNow: START, baseline: START, pendingEvents: 0, controlEnabled: this.controlEnabled });
       case "POST /api/v1/clock/advance":
-        if (!this.controlEnabled) {
-          return { status: 403, json: { code: "SIMULATION_CONTROL_DISABLED", message: "Simulation control is disabled" } };
-        }
         return ok({ previousVirtualTime: START, virtualNow: "2026-01-01T01:00:00Z", drainedEvents: 0 });
       case "GET /api/v1/transfers": {
         const items = [...this.transfers.values()].filter(

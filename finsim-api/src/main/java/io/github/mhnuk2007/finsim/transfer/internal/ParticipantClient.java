@@ -1,28 +1,42 @@
 package io.github.mhnuk2007.finsim.transfer.internal;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import io.github.mhnuk2007.finsim.core.ApiErrorCode;
 import io.github.mhnuk2007.finsim.core.AtmDispenseStatus;
 import io.github.mhnuk2007.finsim.core.DispenseConservation;
+import io.github.mhnuk2007.finsim.core.Emitter;
 import io.github.mhnuk2007.finsim.core.IpAddressSupport;
 import io.github.mhnuk2007.finsim.core.PaymentLegEvidence;
+import io.github.mhnuk2007.finsim.core.ReasonCode;
+import io.github.mhnuk2007.finsim.core.Transfer;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.Collection;
+import java.util.Currency;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpRequest;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.ClientHttpRequestExecution;
 import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -34,6 +48,15 @@ import org.springframework.web.client.RestClientResponseException;
 @Component
 public class ParticipantClient {
 
+  /** Names the store behind a reply, so that a store that lost its payments is noticed. */
+  static final String STORE_ID_HEADER = "FinSim-Store-Id";
+
+  private static final Logger log = LoggerFactory.getLogger(ParticipantClient.class);
+  // No comma: a proxy can join two headers into one.
+  private static final Pattern STORE_ID = Pattern.compile("[!-+\\--~]{1,64}");
+
+  private final Map<String, HeardStoreId> storeIds = new ConcurrentHashMap<>();
+  private final AtomicLong calls = new AtomicLong();
   private final RestClient restClient;
   private final boolean allowPrivateAddresses;
   private final Set<String> internalHosts;
@@ -79,7 +102,11 @@ public class ParticipantClient {
         };
     factory.setConnectTimeout(connectTimeout);
     factory.setReadTimeout(readTimeout);
-    this.restClient = RestClient.builder().requestFactory(factory).build();
+    this.restClient =
+        RestClient.builder()
+            .requestFactory(factory)
+            .requestInterceptor(this::rememberStoreId)
+            .build();
     this.allowPrivateAddresses = allowPrivateAddresses;
     this.internalHosts = IpAddressSupport.normalizeHosts(internalHosts);
   }
@@ -94,10 +121,12 @@ public class ParticipantClient {
 
   ParticipantClient(
       RestClient restClient, boolean allowPrivateAddresses, Collection<String> internalHosts) {
-    this.restClient = restClient;
+    this.restClient = restClient.mutate().requestInterceptor(this::rememberStoreId).build();
     this.allowPrivateAddresses = allowPrivateAddresses;
     this.internalHosts = IpAddressSupport.normalizeHosts(internalHosts);
   }
+
+  static final String IDEMPOTENCY_CONFLICT = ApiErrorCode.IDEMPOTENCY_CONFLICT.code();
 
   public enum CallStatus {
     COMPLETED,
@@ -105,8 +134,26 @@ public class ParticipantClient {
     TIMED_OUT
   }
 
+  /** The ID of a participant's store, or {@code null} for none, and the call that returned it. */
+  private record HeardStoreId(String id, long call) {}
+
   public record PaymentCallOutcome(
-      CallStatus status, String reasonCode, String participantReference, String errorMessage) {
+      CallStatus status,
+      String reasonCode,
+      String participantReference,
+      String errorMessage,
+      @JsonInclude(JsonInclude.Include.NON_NULL) String storeId,
+      @JsonInclude(JsonInclude.Include.NON_NULL) Emitter emittedBy) {
+
+    public PaymentCallOutcome(
+        CallStatus status, String reasonCode, String participantReference, String errorMessage) {
+      this(status, reasonCode, participantReference, errorMessage, null, null);
+    }
+
+    private PaymentCallOutcome from(HttpHeaders headers) {
+      return new PaymentCallOutcome(
+          status, reasonCode, participantReference, errorMessage, storeIdIn(headers), emittedBy);
+    }
 
     public static PaymentCallOutcome completed(String participantReference) {
       return new PaymentCallOutcome(CallStatus.COMPLETED, null, participantReference, null);
@@ -116,8 +163,30 @@ public class ParticipantClient {
       return new PaymentCallOutcome(CallStatus.REJECTED, reasonCode, null, message);
     }
 
+    /** FinSim itself refused the address of the participant, which never got the request. */
+    public static PaymentCallOutcome notSent(String message) {
+      return new PaymentCallOutcome(
+          CallStatus.REJECTED,
+          ReasonCode.ROUTING_ERROR.code(),
+          null,
+          message,
+          null,
+          Emitter.FINSIM);
+    }
+
     public static PaymentCallOutcome timedOut(String message) {
       return new PaymentCallOutcome(CallStatus.TIMED_OUT, null, null, message);
+    }
+
+    /** The participant knows the key with another request, and may have applied that one. */
+    public static PaymentCallOutcome conflict(String message) {
+      return new PaymentCallOutcome(
+          CallStatus.TIMED_OUT, IDEMPOTENCY_CONFLICT, null, conflictDetails(message));
+    }
+
+    /** Whether the outcome is open because of a conflict, which repeating the call won't end. */
+    boolean needsReview() {
+      return status == CallStatus.TIMED_OUT && IDEMPOTENCY_CONFLICT.equals(reasonCode);
     }
   }
 
@@ -130,7 +199,25 @@ public class ParticipantClient {
       @JsonInclude(JsonInclude.Include.NON_NULL) String reversalOf,
       String provenance) {}
 
-  public record MoneyPayload(String amount, String currency) {}
+  public record MoneyPayload(String amount, String currency) {
+
+    /**
+     * An amount has the same text before and after it was saved, which adds zeros. Otherwise a
+     * participant that gets a payment again refuses the key, since the request has changed.
+     */
+    static MoneyPayload of(BigDecimal amount, String currency) {
+      int scale = Math.max(amount.stripTrailingZeros().scale(), minorUnits(currency));
+      return new MoneyPayload(amount.setScale(scale).toPlainString(), currency);
+    }
+
+    private static int minorUnits(String currency) {
+      try {
+        return Currency.getInstance(currency).getDefaultFractionDigits();
+      } catch (IllegalArgumentException ex) {
+        return 2; // A transfer may name a currency that ISO 4217 does not have.
+      }
+    }
+  }
 
   public record LegResponsePayload(
       String transactionId,
@@ -138,8 +225,32 @@ public class ParticipantClient {
       String status,
       String reasonCode,
       String participantReference,
-      String provenance)
-      implements PaymentLegEvidence {}
+      String provenance,
+      @JsonInclude(JsonInclude.Include.NON_NULL) String storeId)
+      implements PaymentLegEvidence {
+
+    public LegResponsePayload(
+        String transactionId,
+        String direction,
+        String status,
+        String reasonCode,
+        String participantReference,
+        String provenance) {
+      this(transactionId, direction, status, reasonCode, participantReference, provenance, null);
+    }
+
+    /** The store ID comes from the header only, never from the body. */
+    private LegResponsePayload from(HttpHeaders headers) {
+      return new LegResponsePayload(
+          transactionId,
+          direction,
+          status,
+          reasonCode,
+          participantReference,
+          provenance,
+          storeIdIn(headers));
+    }
+  }
 
   public record ParticipantErrorPayload(String code, String message) {}
 
@@ -197,6 +308,35 @@ public class ParticipantClient {
     public static AtmCallOutcome timedOut(String message) {
       return new AtmCallOutcome(AtmCallStatus.TIMED_OUT, null, null, message);
     }
+
+    /** See {@link PaymentCallOutcome#conflict}. */
+    public static AtmCallOutcome conflict(String message) {
+      return new AtmCallOutcome(
+          AtmCallStatus.TIMED_OUT, null, IDEMPOTENCY_CONFLICT, conflictDetails(message));
+    }
+
+    boolean needsReview() {
+      return status == AtmCallStatus.TIMED_OUT && IDEMPOTENCY_CONFLICT.equals(reasonCode);
+    }
+  }
+
+  private static String conflictDetails(String message) {
+    return IDEMPOTENCY_CONFLICT
+        + ": the participant knows this Idempotency-Key with another request, which does not tell whether it was applied: "
+        + message;
+  }
+
+  /**
+   * Whether one of these stages has ended in an idempotency conflict before. The stage history
+   * keeps the code, also that of a conflict which an earlier version took for a rejection.
+   */
+  static boolean hadConflict(Transfer transfer, String... stages) {
+    return transfer.getStageHistory().stream()
+        .anyMatch(
+            entry ->
+                List.of(stages).contains(entry.stage())
+                    && entry.details() != null
+                    && entry.details().contains(IDEMPOTENCY_CONFLICT));
   }
 
   /**
@@ -212,7 +352,7 @@ public class ParticipantClient {
     String url = normalizeUrl(baseUrl) + "/finsim/v1/payments";
     try {
       validateTargetSafety(url);
-      LegResponsePayload response =
+      ResponseEntity<LegResponsePayload> reply =
           restClient
               .post()
               .uri(url)
@@ -221,20 +361,23 @@ public class ParticipantClient {
               .body(request)
               .retrieve()
               .onStatus(HttpStatusCode::is3xxRedirection, ParticipantClient::rejectRedirect)
-              .body(LegResponsePayload.class);
+              .toEntity(LegResponsePayload.class);
 
+      LegResponsePayload response = reply.getBody();
       validateLeg(response, request.transactionId(), request.direction());
-      return switch (response.status()) {
-        case "COMPLETED" -> PaymentCallOutcome.completed(response.participantReference());
-        case "REJECTED" ->
-            PaymentCallOutcome.rejected(
-                response.reasonCode(), "Participant returned REJECTED status");
-        default ->
-            PaymentCallOutcome.timedOut(
-                "Participant returned asynchronous status: " + response.status());
-      };
+      PaymentCallOutcome outcome =
+          switch (response.status()) {
+            case "COMPLETED" -> PaymentCallOutcome.completed(response.participantReference());
+            case "REJECTED" ->
+                PaymentCallOutcome.rejected(
+                    response.reasonCode(), "Participant returned REJECTED status");
+            default ->
+                PaymentCallOutcome.timedOut(
+                    "Participant returned asynchronous status: " + response.status());
+          };
+      return outcome.from(reply.getHeaders());
     } catch (SecurityException ex) {
-      return PaymentCallOutcome.rejected("ROUTING_ERROR", ex.getMessage());
+      return PaymentCallOutcome.notSent(ex.getMessage());
     } catch (ResourceAccessException ex) {
       // Timeout, connection failure, or unresolvable host -> UNKNOWN outcome
       return PaymentCallOutcome.timedOut(ex.getMessage());
@@ -246,7 +389,11 @@ public class ParticipantClient {
           return PaymentCallOutcome.timedOut(
               "Invalid participant error body for HTTP " + statusCode);
         }
-        return PaymentCallOutcome.rejected(error.code(), error.message());
+        PaymentCallOutcome outcome =
+            statusCode == 409 && IDEMPOTENCY_CONFLICT.equals(error.code())
+                ? PaymentCallOutcome.conflict(error.message())
+                : PaymentCallOutcome.rejected(error.code(), error.message());
+        return outcome.from(ex.getResponseHeaders());
       }
       // Includes rejected 3xx redirects: an uncertain outcome, never a confirmed one.
       return PaymentCallOutcome.timedOut(
@@ -263,6 +410,104 @@ public class ParticipantClient {
     }
   }
 
+  /** A leg or dispense is missing from a store that is not known to be the one before the debit. */
+  static final class ReplacedStoreException extends RestClientException {
+    /** Without both IDs, the participant sends an invalid one now. */
+    ReplacedStoreException(String expected, String actual) {
+      super(
+          "The participant's store was %s before the debit and is %s now, so a missing leg does not prove that it was never received"
+              .formatted(
+                  describe(expected),
+                  expected == null && actual == null
+                      ? "sent with an invalid ID"
+                      : describe(actual)));
+    }
+
+    /** The participant has never sent an ID, and the run of the payment has ended. */
+    ReplacedStoreException() {
+      super(
+          "FinSim has heard no store ID from the participant and the simulation run of this payment has ended, so a missing leg does not prove that it was never received");
+    }
+
+    private static String describe(String storeId) {
+      return storeId != null ? storeId : "without a usable ID";
+    }
+  }
+
+  /**
+   * Returns the last store ID of a participant, or {@code null} when it has never sent one. Asks
+   * the participant, and then {@code lastSaved}, only when nothing was heard since the start. A
+   * participant that stops sending its ID keeps the last one, so it is not taken for one without.
+   */
+  public String storeId(String baseUrl, Supplier<String> lastSaved) {
+    String participant = normalizeUrl(baseUrl);
+    if (!storeIds.containsKey(participant)) {
+      try {
+        askHealth(participant);
+      } catch (RuntimeException ex) {
+        log.debug("No store ID from {}: {}", participant, ex.getMessage());
+      }
+      // Do not ask an unreachable participant again before every payment.
+      if (!storeIds.containsKey(participant)) {
+        storeIds.putIfAbsent(participant, new HeardStoreId(lastSaved.get(), 0));
+      }
+    }
+    return storeIds.get(participant).id();
+  }
+
+  /** As {@link #storeId}, but never asks the participant. */
+  String knownStoreId(String baseUrl, Supplier<String> lastSaved) {
+    HeardStoreId heard = storeIds.get(normalizeUrl(baseUrl));
+    return heard != null ? heard.id() : lastSaved.get();
+  }
+
+  /** Asks a participant for its health now. Fails unless it names the store {@code expected}. */
+  void requireStoreNow(String baseUrl, String expected) {
+    HttpHeaders reply = askHealth(baseUrl);
+    String storeId = storeIdIn(reply);
+    if (expected == null && storeId != null) {
+      throw new ReplacedStoreException(null, storeId);
+    }
+    requireStore(expected, reply);
+  }
+
+  private HttpHeaders askHealth(String baseUrl) {
+    String url = normalizeUrl(baseUrl) + "/finsim/v1/institution/health";
+    validateTargetSafety(url);
+    return restClient
+        .get()
+        .uri(url)
+        .retrieve()
+        .onStatus(HttpStatusCode::is3xxRedirection, ParticipantClient::rejectRedirect)
+        .toBodilessEntity()
+        .getHeaders();
+  }
+
+  private ClientHttpResponse rememberStoreId(
+      HttpRequest request, byte[] body, ClientHttpRequestExecution execution) throws IOException {
+    long call = calls.incrementAndGet();
+    ClientHttpResponse response = execution.execute(request, body);
+    String storeId = storeIdIn(response.getHeaders());
+    if (storeId != null) {
+      // A slow reply of an earlier store does not replace the ID from a later call.
+      storeIds.merge(
+          request.getURI().toString().replaceFirst("/finsim/v1/.*", ""),
+          new HeardStoreId(storeId, call),
+          (last, heard) -> heard.call() > last.call() ? heard : last);
+    }
+    return response;
+  }
+
+  /** Returns the only store ID in the headers, or {@code null} if it is missing or not valid. */
+  private static String storeIdIn(HttpHeaders headers) {
+    List<String> storeIds = headers != null ? headers.get(STORE_ID_HEADER) : null;
+    return storeIds != null
+            && storeIds.size() == 1
+            && STORE_ID.matcher(storeIds.getFirst()).matches()
+        ? storeIds.getFirst()
+        : null;
+  }
+
   /**
    * Returns a matching leg or, only for a contractual 404 LEG_NOT_FOUND, an empty result. Protocol
    * and transport failures propagate to the resolver's UNKNOWN path. In particular, absence
@@ -270,28 +515,44 @@ public class ParticipantClient {
    */
   public Optional<LegResponsePayload> queryLegStatus(
       String baseUrl, String transactionId, String direction) {
+    return queryLegStatus(baseUrl, transactionId, direction, null);
+  }
+
+  /** As above, and a leg counts as absent only in the store {@code expectedStoreId}, if given. */
+  public Optional<LegResponsePayload> queryLegStatus(
+      String baseUrl, String transactionId, String direction, String expectedStoreId) {
     String leg = direction.toUpperCase(Locale.ROOT);
     String url = normalizeUrl(baseUrl) + "/finsim/v1/payments/" + transactionId + "?leg=" + leg;
     validateTargetSafety(url);
     try {
-      LegResponsePayload response =
+      ResponseEntity<LegResponsePayload> reply =
           restClient
               .get()
               .uri(url)
               .retrieve()
               .onStatus(HttpStatusCode::is3xxRedirection, ParticipantClient::rejectRedirect)
-              .body(LegResponsePayload.class);
-      validateLeg(response, transactionId, leg);
-      return Optional.of(response);
+              .toEntity(LegResponsePayload.class);
+      validateLeg(reply.getBody(), transactionId, leg);
+      return Optional.of(reply.getBody().from(reply.getHeaders()));
     } catch (RestClientResponseException ex) {
       if (ex.getStatusCode().value() != 404) {
         throw ex;
       }
       ParticipantErrorPayload error = paymentError(ex);
       if (error != null && "LEG_NOT_FOUND".equals(error.code())) {
+        requireStore(expectedStoreId, ex.getResponseHeaders());
         return Optional.empty();
       }
       throw new IndeterminateLegException("Participant 404 without a valid LEG_NOT_FOUND error");
+    }
+  }
+
+  /** Without an expected ID the reply may have none, but not an invalid one: that names a store. */
+  private static void requireStore(String expected, HttpHeaders reply) {
+    String storeId = storeIdIn(reply);
+    boolean invalid = storeId == null && reply != null && reply.get(STORE_ID_HEADER) != null;
+    if (expected != null ? !expected.equals(storeId) : invalid) {
+      throw new ReplacedStoreException(expected, storeId);
     }
   }
 
@@ -349,7 +610,9 @@ public class ParticipantClient {
           ParticipantErrorPayload error = ex.getResponseBodyAs(ParticipantErrorPayload.class);
           String code = error != null && error.code() != null ? error.code() : "ATM_HARDWARE_FAULT";
           String message = error != null ? error.message() : ex.getMessage();
-          return AtmCallOutcome.rejected(code, message);
+          return statusCode == 409 && IDEMPOTENCY_CONFLICT.equals(code)
+              ? AtmCallOutcome.conflict(message)
+              : AtmCallOutcome.rejected(code, message);
         } catch (Exception ignored) {
           return AtmCallOutcome.rejected("ATM_HARDWARE_FAULT", ex.getResponseBodyAsString());
         }
@@ -377,6 +640,12 @@ public class ParticipantClient {
    */
   public Optional<AtmDispenseResponsePayload> queryAtmDispenseStatus(
       String baseUrl, String transactionId) {
+    return queryAtmDispenseStatus(baseUrl, transactionId, null);
+  }
+
+  /** As above, and a dispense counts as absent only in the store {@code expectedStoreId}. */
+  public Optional<AtmDispenseResponsePayload> queryAtmDispenseStatus(
+      String baseUrl, String transactionId, String expectedStoreId) {
     String url = normalizeUrl(baseUrl) + "/finsim/v1/atm/dispenses/" + transactionId;
     validateTargetSafety(url);
     try {
@@ -395,6 +664,7 @@ public class ParticipantClient {
       }
       ParticipantErrorPayload error = paymentError(ex);
       if (error != null && "LEG_NOT_FOUND".equals(error.code())) {
+        requireStore(expectedStoreId, ex.getResponseHeaders());
         return Optional.empty();
       }
       throw new IndeterminateAtmStatusException(

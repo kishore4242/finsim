@@ -183,11 +183,21 @@ public class TransferService {
    */
   public TransferExecutionResult executeTransfer(
       String networkId, String idempotencyKey, CreateTransferRequest request) {
+    return executeTransfer(networkId, idempotencyKey, null, request);
+  }
+
+  /** As above, but only in {@code expectedRunId}, unless it is null. */
+  public TransferExecutionResult executeTransfer(
+      String networkId,
+      String idempotencyKey,
+      String expectedRunId,
+      CreateTransferRequest request) {
 
     validateIdempotencyKey(idempotencyKey);
     validateRequest(networkId, request);
 
-    try (WorkPermit permit = SimulationRunContext.acquirePermitOrDefault(runContext)) {
+    try (WorkPermit permit =
+        SimulationRunContext.acquirePermitOrDefault(runContext, expectedRunId)) {
       String runId = permit.simulationRunId();
 
       // 1. Check if an execution with this idempotency key already exists in the active run
@@ -285,9 +295,15 @@ public class TransferService {
           transferRepository
               .findById(transactionId)
               .orElseThrow(() -> new TransferNotFoundException(transactionId));
+      // After the load, so that a call which starts later raises the version that is used below.
+      boolean callUnderWay = orchestrator.isCallUnderWay(transactionId);
+      if (callUnderWay && entity.getState() == TransferState.UNKNOWN) {
+        // Another /resolve is at work. Its call can still move money, so nothing is decided here.
+        return getTransfer(transactionId);
+      }
       if (entity.getState() == TransferState.IN_PROGRESS) {
         Instant currentTime = now();
-        if (!isStaleInProgress(entity, currentTime)) {
+        if (callUnderWay || !isStaleInProgress(entity, currentTime)) {
           throw new TransferNotResolvableException(
               "Transfer '%s' is still IN_PROGRESS (%s) and cannot be reclaimed yet."
                   .formatted(transactionId, describeStaleEvidence(entity, currentTime)));

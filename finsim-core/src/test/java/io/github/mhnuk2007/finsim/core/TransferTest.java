@@ -652,6 +652,23 @@ class TransferTest {
     }
 
     @Test
+    @DisplayName("A transfer that is settled after all needs no manual review")
+    void settlingClearsTheManualReviewFlag() {
+      for (boolean completed : new boolean[] {true, false}) {
+        Transfer transfer = createStandardTransfer();
+        transfer.accept("v", BASE_TIME.plusSeconds(1));
+        transfer.startProcessing("debit", BASE_TIME.plusSeconds(2));
+        transfer.markUnknown("debit", PendingAction.NONE, true, BASE_TIME.plusSeconds(3));
+        if (completed) {
+          transfer.complete("resolve", BASE_TIME.plusSeconds(4));
+        } else {
+          transfer.reject("resolve", "AC04", Emitter.SOURCE, BASE_TIME.plusSeconds(4));
+        }
+        assertThat(transfer.isNeedsManualReview()).isFalse();
+      }
+    }
+
+    @Test
     @DisplayName("Resolution status can be updated while UNKNOWN")
     void updateResolutionStatusWhileUnknown() {
       Transfer transfer = createStandardTransfer();

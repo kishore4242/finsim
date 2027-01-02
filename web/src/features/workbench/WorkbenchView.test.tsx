@@ -176,7 +176,7 @@ describe("WorkbenchView workflows", () => {
 
   it.each([
     [{ state: "COMPLETED" as const }, "Transfer tx-unknown resolved (COMPLETED)"],
-    [{ state: "UNKNOWN" as const }, "Transfer tx-unknown is still UNKNOWN. Resolve it again later."],
+    [{ state: "UNKNOWN" as const }, "Transfer tx-unknown is still UNKNOWN: bank-b has not confirmed the credit. Resolve it again later."],
     [{ state: "REJECTED" as const, reasonCode: "AC04" }, "Transfer tx-unknown was rejected (AC04)"],
   ])("announces the outcome of a resolve (%o)", async (result, outcome) => {
     const user = userEvent.setup();

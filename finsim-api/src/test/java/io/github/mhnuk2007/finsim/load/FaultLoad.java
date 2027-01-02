@@ -308,7 +308,13 @@ public final class FaultLoad {
                 // Only the serial replay probe has finite winners.
                 assertThat(
                         repository.decrementRemainingCountIfPositive(
-                            winner.faultId(), Instant.now()))
+                            winner.faultId(),
+                            rows.stream()
+                                .filter(rule -> rule.getId().equals(winner.faultId()))
+                                .findFirst()
+                                .orElseThrow()
+                                .getInstanceId(),
+                            Instant.now()))
                     .isEqualTo(1);
               }
               return new Call(

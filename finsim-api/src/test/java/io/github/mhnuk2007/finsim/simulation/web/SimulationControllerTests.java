@@ -1,8 +1,11 @@
 package io.github.mhnuk2007.finsim.simulation.web;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -17,12 +20,20 @@ import io.github.mhnuk2007.finsim.sim.SimulationLifecycleState;
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SimulationSnapshotSummary;
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SimulationStatusResponse;
 import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SimulationTransitionResponse;
+import io.github.mhnuk2007.finsim.simulation.SimulationDtos.SnapshotRetention;
 import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.InvalidSimulationRequestException;
 import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SimulationControlDisabledException;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SnapshotLimitReachedException;
+import io.github.mhnuk2007.finsim.simulation.SimulationExceptions.SnapshotRetiredException;
 import io.github.mhnuk2007.finsim.simulation.SimulationLifecycleService;
+import io.github.mhnuk2007.finsim.simulation.SimulationProperties;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -47,11 +58,18 @@ class SimulationControllerTests {
     when(service.status())
         .thenReturn(
             new SimulationStatusResponse(
-                "run-1", SimulationLifecycleState.ACTIVE, "boot-1", T0, 0, false, true));
+                "run-1",
+                SimulationLifecycleState.ACTIVE,
+                "boot-1",
+                T0,
+                0,
+                false,
+                true,
+                new SnapshotRetention(1, 100, T0)));
     when(service.captureSnapshot("baseline", "desc"))
         .thenReturn(
             new SimulationSnapshotSummary(
-                "snap-1", "baseline", "desc", "run-1", "boot-1", T0, T0, "a".repeat(64)));
+                "snap-1", "baseline", "desc", "run-1", "boot-1", T0, T0, "a".repeat(64), true));
     when(service.captureSnapshot(null, null))
         .thenThrow(new InvalidSimulationRequestException("Snapshot 'name' is required."));
     when(service.captureSnapshot("", null))
@@ -101,6 +119,14 @@ class SimulationControllerTests {
         .andExpect(jsonPath("$.lifecycleStatus").value("ACTIVE"));
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1})
+  void refusesALimitThatAllowsNoSnapshot(int limit) {
+    assertThatThrownBy(() -> new SimulationProperties(true, T0, Duration.ZERO, List.of(), limit))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("finsim.simulation.max-snapshots");
+  }
+
   @Test
   @DisplayName(
       "Issue #32 PR3 (MockMvc): ADR 0005 error codes map to exact HTTP statuses (403/404/409/422/500)")
@@ -140,6 +166,25 @@ class SimulationControllerTests {
     mvc.perform(post("/api/v1/simulations/snapshots/failed/restore"))
         .andExpect(status().isInternalServerError())
         .andExpect(jsonPath("$.code").value("SIMULATION_RESTORE_FAILED"));
+
+    doThrow(new SnapshotNotFoundException("missing")).when(service).retireSnapshot("missing");
+    when(service.restoreSnapshot("retired")).thenThrow(new SnapshotRetiredException("retired", T0));
+    doThrow(new SnapshotLimitReachedException(3)).when(service).captureSnapshot("full", null);
+
+    mvc.perform(delete("/api/v1/simulations/snapshots/missing"))
+        .andExpect(status().isNotFound())
+        .andExpect(jsonPath("$.code").value("SNAPSHOT_NOT_FOUND"));
+
+    mvc.perform(post("/api/v1/simulations/snapshots/retired/restore"))
+        .andExpect(status().isGone())
+        .andExpect(jsonPath("$.code").value("SNAPSHOT_RETIRED"));
+
+    mvc.perform(
+            post("/api/v1/simulations/snapshots")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"name\":\"full\"}"))
+        .andExpect(status().isConflict())
+        .andExpect(jsonPath("$.code").value("SNAPSHOT_LIMIT_REACHED"));
 
     mvc.perform(post("/api/v1/simulations/reset"))
         .andExpect(status().isForbidden())

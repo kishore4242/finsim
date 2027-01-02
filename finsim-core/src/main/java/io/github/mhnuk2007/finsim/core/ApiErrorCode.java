@@ -25,6 +25,10 @@ public enum ApiErrorCode {
       "The Idempotency-Key header is missing or not between 8 and 128 characters"),
   IDEMPOTENCY_CONFLICT(
       "IDEMPOTENCY_CONFLICT", "The Idempotency-Key was used with a different request body"),
+  CONCURRENT_MODIFICATION(
+      "CONCURRENT_MODIFICATION",
+      "Another request changed the transfer while this one ran; its outcome is not known from this"
+          + " response"),
   RECONCILIATION_REQUIRED(
       "RECONCILIATION_REQUIRED", "Transfer is in UNKNOWN state and must be resolved before retry"),
   TRANSFER_NOT_RESOLVABLE(
@@ -50,7 +54,14 @@ public enum ApiErrorCode {
       "Simulation-control mutation endpoint is disabled in this environment"),
   SIMULATION_BUSY(
       "SIMULATION_BUSY", "Simulation lifecycle transition is in progress; retry once active"),
+  SIMULATION_RUN_ENDED(
+      "SIMULATION_RUN_ENDED",
+      "The request names a simulation run that is not the active one; nothing was changed or sent"),
   SNAPSHOT_NOT_FOUND("SNAPSHOT_NOT_FOUND", "The requested simulation snapshot does not exist"),
+  SNAPSHOT_LIMIT_REACHED(
+      "SNAPSHOT_LIMIT_REACHED",
+      "The server holds as many snapshots as it may; retire one before capturing another"),
+  SNAPSHOT_RETIRED("SNAPSHOT_RETIRED", "The snapshot was retired and can no longer be restored"),
   SNAPSHOT_INCOMPATIBLE(
       "SNAPSHOT_INCOMPATIBLE", "Snapshot cannot be restored in this runtime or JVM boot"),
   SNAPSHOT_INTEGRITY_FAILED(

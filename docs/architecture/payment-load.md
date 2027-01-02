@@ -83,6 +83,8 @@ For [#326](https://github.com/mhnuk2007/finsim/issues/326) a save counts the sto
 
 The number of statements stays, since each event is still a row of its own and a count takes the place of each read. A failure in the middle of a group now stores none of its events, where the ones before it used to stay. The stages are saved before the group, so the transfer can still be resolved.
 
+Since [#585](https://github.com/mhnuk2007/finsim/issues/585) each call that moves money is preceded by one more statement, in a transaction of its own, and the postings share the transaction of the state they belong to. A clean transfer now takes 36 statements and 13 commits, a capture 38 and 18, and one rejected by the source 27 and 9. The load test was not run again.
+
 The load test ran on one GitHub-hosted runner with the baseline profile, `caa4a68` and the change in turns, twice each. Both rounds are shown.
 
 | Workload | Workers | Payments/s before | Payments/s after | Primary p95 before (ms) | Primary p95 after (ms) |

@@ -52,3 +52,5 @@ npm test
 ```
 
 Money uses `decimal.js`; JavaScript floating-point numbers are never used for monetary calculations. Amounts and balances have up to 14 whole digits and 8 decimals: a larger amount returns `400 INVALID_REQUEST`, and a credit that would take the balance past that returns `422 AM02`. Idempotency, rejection memory, status lookup, and reversal rules follow the shared contract conformance suite.
+
+Every reply has the header `FinSim-Store-Id`. The ledger lives in memory, so each start makes a new ID, and FinSim does not take a `404` from a new ledger as proof that an earlier payment never arrived.

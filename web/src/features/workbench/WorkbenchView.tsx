@@ -34,7 +34,7 @@ import {
 import { FaultBadge } from "@/components/shared/StateBadge";
 import { useToast } from "@/components/shared/Toast";
 import { TraceWaterfall } from "@/features/traces/TraceWaterfall";
-import { readEvidence } from "@/features/traces/legEvidence";
+import { readEvidence, showsDuplicateDelivery } from "@/features/traces/legEvidence";
 import { resolveMutationKey, useResolving } from "@/features/traces/useResolving";
 import { useTransferTrace } from "@/features/traces/useTransferTrace";
 import { LostReplyLesson } from "@/features/workbench/LostReplyLesson";
@@ -67,7 +67,8 @@ import {
   generateIdempotencyKey,
 } from "@/lib/utils";
 import { mutationNetworkMode } from "@/lib/mutationNetworkMode";
-import { resolveOutcome } from "@/lib/resolveOutcome";
+import { isRefusal, NotSentError } from "@/lib/submission";
+import { transferOutcome } from "@/lib/transferOutcome";
 import { useSharedValue } from "@/lib/useSharedValue";
 import { getDemoAccounts } from "@/mocks/demoEngine";
 
@@ -332,6 +333,38 @@ export function WorkbenchView({
     showToast(msg, isAuthGuard ? "warning" : "error", { announced: false });
   };
 
+  const announceAnswer = (answer: { transfer: TransferResponse; status: number; replayed: boolean }) => {
+    const [message, type] = transferOutcome(answer.transfer);
+    if (!answer.replayed) showToast(message, type);
+    else {
+      showToast(
+        `Replay ${answer.status} OK, no new payment. ${message}`,
+        type === "success" ? "info" : type,
+      );
+    }
+  };
+
+  const announcePreset = async (
+    preset: WorkbenchPreset,
+    transfer: TransferResponse,
+    isSameScope: () => boolean,
+  ) => {
+    const [message, type] = transferOutcome(transfer);
+    if (preset !== DUPLICATE_DELIVERY) return showToast(message, type);
+    const { transactionId } = transfer;
+    const events = await api.getTrace(transactionId).then((trace) => trace.events, () => []);
+    if (!isSameScope()) return;
+    const outcome = message.replace(/\.$/, "");
+    if (showsDuplicateDelivery(transfer, events)) {
+      showToast(`${outcome}. The trace shows a second delivery that was not applied again.`, type);
+    } else {
+      showToast(
+        `${outcome}. A duplicate delivery was requested, but the trace does not verify it.`,
+        type === "success" ? "info" : type,
+      );
+    }
+  };
+
   const refreshAll = () => {
     queryClient.invalidateQueries({ queryKey: ["faults", mode, apiBaseUrl] });
     queryClient.invalidateQueries({ queryKey: ["trace", mode, apiBaseUrl] });
@@ -352,6 +385,7 @@ export function WorkbenchView({
   const transferMutation = useMutation({
     networkMode: mutationNetworkMode(mode),
     onMutate: (vars: { idempotencyKey: string; body: CreateTransferRequest }) => {
+      const previousSubmitted = lastSubmitted;
       // Capture original submitted request immediately so a lost response can still be retried
       // with the exact same key and payload instead of generating a new transfer.
       setLastSubmitted({
@@ -361,12 +395,12 @@ export function WorkbenchView({
         idempotencyKey: vars.idempotencyKey,
         body: vars.body,
       });
-      return { isSameScope: captureScope() };
+      return { isSameScope: captureScope(), previousSubmitted };
     },
     mutationFn: (vars: { idempotencyKey: string; body: CreateTransferRequest }) => {
       if (!canSend(vars.body.from.institutionId, vars.body.to.institutionId)) {
         return Promise.reject(
-          new Error(
+          new NotSentError(
             "Selected institutions are not currently eligible in the active directory. Refresh and select valid participants.",
           ),
         );
@@ -392,28 +426,13 @@ export function WorkbenchView({
       setErrorState(null);
       onTransferCreated(tx);
       refreshAll();
-      if (result.replayed) {
-        showToast(
-          `Replay ${result.status} OK: returned existing transfer ${tx.transactionId} (${tx.state})`,
-          "info",
-        );
-      } else if (tx.state === "COMPLETED") {
-        showToast(
-          `Transfer ${tx.transactionId} completed (${formatMoney(tx.money.amount, tx.money.currency)})`,
-          "success",
-        );
-      } else if (tx.state === "UNKNOWN") {
-        showToast(
-          `Transfer ${tx.transactionId} entered UNKNOWN state (reconciliation required)`,
-          "warning",
-        );
-      } else {
-        showToast(`Transfer ${tx.transactionId} state: ${tx.state}`, "info");
-      }
+      announceAnswer(result);
     },
     onError: (err, _vars, context) => {
       if (!context?.isSameScope()) return;
-      setHasUnresolvedSubmission(true);
+      // A refusal made no payment, so an earlier one stays the one to replay or to look for.
+      if (isRefusal(err)) setLastSubmitted(context.previousSubmitted);
+      else setHasUnresolvedSubmission(true);
       handleMutationError(err, "Transfer failed");
     },
   });
@@ -461,21 +480,12 @@ export function WorkbenchView({
       setErrorState(null);
       onTransferCreated(tx);
       refreshAll();
-      if (result.replayed) {
-        showToast(
-          `Replay ${result.status} OK: returned existing transfer ${tx.transactionId} (${tx.state})`,
-          "info",
-        );
-      } else {
-        showToast(
-          `Created ${result.status}: transfer ${tx.transactionId} (${tx.state})`,
-          tx.state === "COMPLETED" ? "success" : tx.state === "UNKNOWN" ? "warning" : "info",
-        );
-      }
+      announceAnswer(result);
     },
     onError: (err, _vars, context) => {
       if (!context?.isSameScope()) return;
-      setHasUnresolvedSubmission(true);
+      // The replay of a payment whose ID is known leaves that payment as it was.
+      if (!isRefusal(err) && !lastSubmitted?.transactionId) setHasUnresolvedSubmission(true);
       handleMutationError(err, "Replay failed");
     },
   });
@@ -494,7 +504,7 @@ export function WorkbenchView({
     }) => {
       if (!canSend(fromInstitutionId, toInstitutionId)) {
         return Promise.reject(
-          new Error(
+          new NotSentError(
             "Selected institutions are not currently eligible in the active directory. Refresh and select valid participants.",
           ),
         );
@@ -565,7 +575,7 @@ export function WorkbenchView({
       setErrorState((shown) => (shown === context.shownError ? null : shown));
       onTransferCreated(tx);
       refreshAll();
-      showToast(...resolveOutcome(tx));
+      showToast(...transferOutcome(tx, true));
     },
     onError: (err, { id }, context) => {
       const newerError = latestError.current !== null && latestError.current !== context?.shownError;
@@ -737,20 +747,21 @@ export function WorkbenchView({
         reference,
       };
       const accounts = mode === "demo" ? getDemoAccounts() : null;
-      const tx = await api.createTransfer(networkId, freshKey, body);
+      const submitted = { networkId, mode, apiBaseUrl, idempotencyKey: freshKey, body };
+      const tx = await api.createTransfer(networkId, freshKey, body).catch((err: unknown) => {
+        if (isSameScope() && !isRefusal(err)) {
+          setLastSubmitted(submitted);
+          setHasUnresolvedSubmission(true);
+        }
+        throw err;
+      });
       if (!isSameScope()) {
         queryClient.invalidateQueries({ queryKey: ["transfers"] });
         return;
       }
       markKeySent(freshKey);
-      setLastSubmitted({
-        networkId,
-        mode,
-        apiBaseUrl,
-        idempotencyKey: freshKey,
-        body,
-        transactionId: tx.transactionId,
-      });
+      setLastSubmitted({ ...submitted, transactionId: tx.transactionId });
+      setHasUnresolvedSubmission(false);
       if (lesson && preset === LOST_ACK && accounts) {
         setLessonReplayed(false);
         setLessonRun({
@@ -760,7 +771,7 @@ export function WorkbenchView({
       }
       onTransferCreated(tx);
       refreshAll();
-      showToast(...preset.outcome(tx));
+      void announcePreset(preset, tx, isSameScope);
     } catch (err) {
       if (!isSameScope()) return;
       handleMutationError(err, "Preset failed");
@@ -1165,6 +1176,27 @@ export function WorkbenchView({
           </div>
         </div>
       </div>
+
+      {mode === "demo" &&
+        onRestartDemo &&
+        !hasUnresolvedSubmission &&
+        activeTransfer?.state === "REJECTED" &&
+        activeTransfer.reasonCode === "AM04" && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
+            <p>
+              {activeTransfer.from.institutionId}:{activeTransfer.from.accountReference} has
+              insufficient funds for this payment (AM04). A Demo reset brings back the starting
+              balances.
+            </p>
+            <button
+              type="button"
+              onClick={onRestartDemo}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              Reset Demo
+            </button>
+          </div>
+        )}
 
       {/* Bottom Row: Active Transfer Trace Waterfall */}
       {hasUnresolvedSubmission && lastSubmitted ? (

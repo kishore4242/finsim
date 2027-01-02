@@ -4,10 +4,13 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 import { ApiClientError } from "@/api/client";
 import { useFinSimApi } from "@/api/FinSimApiContext";
 import type { AdvanceClockRequest, ConnectionMode } from "@/api/types";
+import type { SimulationRun } from "@/api/useSimulationRun";
 import { useToast } from "@/components/shared/Toast";
 import { keepControlDenial } from "@/lib/clockControl";
 import { cn } from "@/lib/utils";
 import { mutationNetworkMode } from "@/lib/mutationNetworkMode";
+import { SimulationControls } from "./SimulationControls";
+import { type RequestScope, useSimulationControls } from "./useSimulationControls";
 import {
   buildValidatedAdvanceRequest,
   formatOffsetFromBaseline,
@@ -21,7 +24,7 @@ const QUICK_JUMPS: { label: string; advanceBy: string }[] = [
 ];
 
 const CONTROL_DISABLED =
-  "Virtual clock mutation is disabled in this environment (finsim.simulation.control-enabled=false).";
+  "Simulation control is disabled in this environment (finsim.simulation.control-enabled=false).";
 
 interface VirtualClockWidgetProps {
   mode: ConnectionMode;
@@ -29,6 +32,10 @@ interface VirtualClockWidgetProps {
   operatorToken?: string;
   /** Whether the mode, the server and its run are still those of the render that gave it. */
   isCurrentScope?: () => boolean;
+  /** The active run of a Live simulation. */
+  run?: SimulationRun;
+  onResetDemo?: () => void;
+  onDemoRestored?: () => void;
 }
 
 export function VirtualClockWidget({
@@ -36,6 +43,9 @@ export function VirtualClockWidget({
   apiBaseUrl: propBaseUrl,
   operatorToken,
   isCurrentScope = () => true,
+  run,
+  onResetDemo,
+  onDemoRestored,
 }: VirtualClockWidgetProps) {
   const { api, mode, apiBaseUrl } = useFinSimApi(propMode, propBaseUrl);
   const queryClient = useQueryClient();
@@ -88,6 +98,27 @@ export function VirtualClockWidget({
     };
   }, [isOpen]);
 
+  const reportFailure = async (err: unknown, message: string, sentIn: RequestScope | undefined) => {
+    const isControlDenial =
+      sentIn !== undefined && (await keepControlDenial(queryClient, sentIn.clockKey, err));
+    if (!sentIn?.isCurrentScope()) return;
+    if (isControlDenial) {
+      setErrorMsg(CONTROL_DISABLED);
+      return;
+    }
+    if (err instanceof ApiClientError && err.status === 403) setIsAccessDenied(true);
+    setErrorMsg(message);
+  };
+
+  const simulation = useSimulationControls({
+    isOpen,
+    isCurrentScope,
+    clockKey,
+    onDemoRestored,
+    onStart: () => setErrorMsg(null),
+    onFailure: reportFailure,
+  });
+
   const advanceMutation = useMutation({
     networkMode: mutationNetworkMode(mode),
     onMutate: () => ({ isCurrentScope, clockKey }),
@@ -105,24 +136,22 @@ export function VirtualClockWidget({
         "info",
       );
     },
-    onError: async (err, _req, context) => {
-      const isControlDenial =
-        context !== undefined && (await keepControlDenial(queryClient, context.clockKey, err));
-      if (!context?.isCurrentScope()) return;
-      if (isControlDenial) {
-        setErrorMsg(CONTROL_DISABLED);
-        return;
-      }
-      if (err instanceof ApiClientError && err.status === 403) setIsAccessDenied(true);
-      setErrorMsg(err instanceof Error ? err.message : "Failed to advance virtual clock.");
-    },
+    onError: (err, _req, context) =>
+      reportFailure(err, err instanceof Error ? err.message : "Failed to advance virtual clock.", context),
   });
 
   const clock = clockQuery.data;
   const isControlDisabled = mode === "live" && clock?.controlEnabled === false;
   const isReadOnlyProd = isControlDisabled || (mode === "live" && isAccessDenied);
   const isOffline = mode === "live" && clockQuery.isError;
-  const canMutate = Boolean(clock) && !isReadOnlyProd && !isOffline && !advanceMutation.isPending;
+  const canMutate =
+    Boolean(clock) &&
+    !isReadOnlyProd &&
+    !isOffline &&
+    !advanceMutation.isPending &&
+    !simulation.isPending;
+  const isRunActive = mode === "demo" || run?.id !== undefined;
+  const canAdvance = canMutate && !(run?.id === undefined && run?.isBlocked);
 
   const offsetLabel = clock ? formatOffsetFromBaseline(clock.virtualNow, clock.baseline) : null;
 
@@ -259,7 +288,7 @@ export function VirtualClockWidget({
 
           {isControlDisabled && (
             <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-200">
-              Time advance is locked because{" "}
+              Time advance, snapshots and reset are locked because{" "}
               <code className="font-mono">finsim.simulation.control-enabled=false</code>. Read-only
               clock inspection remains active.
             </div>
@@ -274,7 +303,7 @@ export function VirtualClockWidget({
                 <button
                   key={jump.advanceBy}
                   type="button"
-                  disabled={!canMutate}
+                  disabled={!canAdvance}
                   onClick={() => handleQuickJump(jump.advanceBy)}
                   className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
@@ -335,31 +364,52 @@ export function VirtualClockWidget({
                     : "ISO-8601 timestamp (advanceTo)"
                 }
                 placeholder={
-                  inputKind === "advanceBy" ? "e.g. PT30M or P1D" : "e.g. 2026-01-02T00:00:00Z"
+                  inputKind === "advanceBy" ? "e.g. PT30M, P1D or P2W" : "e.g. 2026-01-02T00:00:00Z"
                 }
                 value={customValue}
                 onChange={(e) => setCustomValue(e.target.value)}
-                disabled={!canMutate}
+                disabled={!canAdvance}
                 className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950"
               />
               <button
                 type="submit"
-                disabled={!canMutate}
+                disabled={!canAdvance}
                 className="rounded-lg bg-signal-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-signal-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-signal-500 dark:text-slate-950 dark:hover:bg-signal-400"
               >
                 {advanceMutation.isPending ? "Advancing..." : "Advance"}
               </button>
             </div>
-
-            {errorMsg && (errorMsg !== CONTROL_DISABLED || isControlDisabled) && (
-              <p
-                role="alert"
-                className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/40 dark:text-rose-300"
-              >
-                {errorMsg}
-              </p>
-            )}
           </form>
+
+          {errorMsg && (errorMsg !== CONTROL_DISABLED || isControlDisabled) && (
+            <p
+              role="alert"
+              className="mt-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/40 dark:text-rose-300"
+            >
+              {errorMsg}
+            </p>
+          )}
+
+          <SimulationControls
+            mode={mode}
+            server={apiBaseUrl || "the Live API of this site"}
+            snapshots={simulation.snapshots}
+            isListUnread={simulation.isListUnread}
+            limit={run?.id === undefined ? undefined : run.snapshotLimit}
+            bootId={run?.id === undefined ? undefined : run.bootId}
+            name={simulation.name}
+            onNameChange={simulation.setName}
+            pastedId={simulation.pastedId}
+            onPastedIdChange={simulation.setPastedId}
+            problem={mode === "live" && run && run.id === undefined ? run.unconfirmed : undefined}
+            canUseSnapshots={canMutate && isRunActive}
+            canRetire={canMutate}
+            canReset={canMutate && (isRunActive || (run?.id === undefined && run?.canReset === true))}
+            onSave={simulation.save}
+            onRestore={simulation.restore}
+            onRetire={simulation.retire}
+            onReset={() => (mode === "demo" ? onResetDemo?.() : simulation.reset())}
+          />
         </div>
       )}
     </div>

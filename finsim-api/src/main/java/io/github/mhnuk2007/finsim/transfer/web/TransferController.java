@@ -1,6 +1,7 @@
 package io.github.mhnuk2007.finsim.transfer.web;
 
 import io.github.mhnuk2007.finsim.core.Transfer;
+import io.github.mhnuk2007.finsim.simulation.SimulationRunContext;
 import io.github.mhnuk2007.finsim.transfer.TransferDtos;
 import io.github.mhnuk2007.finsim.transfer.TransferDtos.CreateTransferRequest;
 import io.github.mhnuk2007.finsim.transfer.TransferDtos.TraceResponse;
@@ -52,10 +53,13 @@ public class TransferController {
       @Parameter(description = "Client idempotency key")
           @RequestHeader(value = "Idempotency-Key", required = false)
           String idempotencyKey,
+      @Parameter(description = "Execute the request only in this simulation run")
+          @RequestHeader(value = SimulationRunContext.EXPECTED_RUN_HEADER, required = false)
+          String expectedRunId,
       @RequestBody CreateTransferRequest request) {
 
     TransferExecutionResult result =
-        transferService.executeTransfer(networkId, idempotencyKey, request);
+        transferService.executeTransfer(networkId, idempotencyKey, expectedRunId, request);
     TransferResponse response = TransferResponse.from(result.transfer());
 
     if (result.isReplay()) {

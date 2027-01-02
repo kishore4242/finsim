@@ -1,40 +1,34 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import { FakeSimulation } from "../src/test/fakeSimulation";
+import { connect } from "./fixtures";
 
-const CHANGES = {
-  reset: "/api/v1/simulations/reset",
-  restore: "/api/v1/simulations/snapshots/snap-1/restore",
-};
+const CHANGES = { reset: "Reset Simulation", restore: "Restore start" };
 const HISTORY = { name: "Payment of another simulation run" };
-
-async function connect(page: Page, server: FakeSimulation) {
-  await page.route(/\/(api|actuator)\//, async (route) => {
-    const { status, json } = await server.answer(route.request().method(), route.request().url());
-    await route.fulfill({ status, json });
-  });
-}
 
 const resolveButton = (page: Page) => page.getByRole("button", { name: "Resolve Transfer" });
 const shownPayment = (page: Page) => new URL(page.url()).searchParams.get("tx");
-const send = (page: Page, path: string) =>
-  page.evaluate(async (url) => (await fetch(url, { method: "POST" })).status, path);
 
-for (const [change, path] of Object.entries(CHANGES)) {
+for (const [change, control] of Object.entries(CHANGES)) {
   test(`a ${change} in one browser closes the payment that is open in another`, async ({ page, browser }) => {
     const server = new FakeSimulation();
-    server.pay("tx-1");
     const other = await (await browser.newContext()).newPage();
     await connect(page, server);
     await connect(other, server);
-    await page.goto("/?mode=live&tab=traces&tx=tx-1");
     await other.goto("/?mode=live&tab=workbench");
+    await other.getByRole("button", { name: /Virtual/ }).click();
+    await other.getByLabel("Snapshot name").fill("start");
+    await other.getByLabel("Snapshot name").press("Enter");
+    await expect(other.getByRole("button", { name: "Restore start" })).toBeEnabled();
+    server.pay("tx-1");
+    await page.goto("/?mode=live&tab=traces&tx=tx-1");
 
     await expect(resolveButton(page)).toBeEnabled();
     const release = server.hold(/resolve$/);
     await resolveButton(page).click();
     await expect.poll(() => server.changes).toContain("POST /api/v1/transfers/tx-1/resolve");
-    expect(await send(other, path)).toBe(200);
+    other.on("dialog", (dialog) => void dialog.accept());
+    await other.getByRole("button", { name: control }).click();
 
     for (const each of [page, other]) {
       const notice = each.getByRole("status", { name: "The simulation run changed from run-1 to run-2" });

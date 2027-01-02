@@ -273,6 +273,16 @@ describe("a trace of the Live API", () => {
     expect(atm?.text).not.toMatch(/refused|refund|Recipient|credit was not sent/);
   });
 
+  it("says that the refund was refused only when the sender's bank refused it", () => {
+    const review: TransferResponse = { ...transfer, pendingAction: "REVERSE_DEBIT", needsManualReview: true };
+    const reversal = (response: unknown) =>
+      panel(review, [lostCredit[0], toUnknown, call("bank-a", { transactionId: "tx-rev", leg: "CREDIT" }, response)]);
+    expect(reversal({ status: "REJECTED", reasonCode: "MS03" })?.text).toContain("bank refused the refund");
+    const replacedStore = reversal({ error: "The participant's store was store-1 before the debit and is store-2 now" });
+    expect(replacedStore?.text).toContain("This transfer needs a manual review.");
+    expect(replacedStore?.text).not.toContain("refused the refund");
+  });
+
   it("tells a confirmed outcome without a reason for the first missing one", () => {
     const resolved: TraceEventDto = { at, kind: "STATE_CHANGE", fromState: "UNKNOWN", toState: "COMPLETED" };
     const accepted = panel({ ...transfer, state: "COMPLETED", pendingAction: "NONE" }, [

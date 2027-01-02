@@ -653,6 +653,16 @@ describe("successful Live API answers (#355)", () => {
     expect(init?.body && JSON.parse(String(init.body))).toEqual(body);
   });
 
+  it.each([
+    { run: undefined, path: "/api/v1/authorizations/auth%2F1" },
+    { run: "run 1", path: "/api/v1/authorizations/auth%2F1?simulationRunId=run+1" },
+    { run: "", path: "/api/v1/authorizations/auth%2F1?simulationRunId=" },
+  ])("reads an authorization from $path", async ({ run, path }) => {
+    await answerWith("{}").getAuthorization("auth/1", run).catch(() => undefined);
+
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe(`https://finsim.example.com${path}`);
+  });
+
   it("refuses a Resolve answer for another transfer", async () => {
     const other = JSON.stringify({ ...transfer, transactionId: "tx-2" });
     await expect(answerWith(other).resolveTransfer("tx-1")).rejects.toMatchObject({

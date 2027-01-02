@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 
 import pytest
@@ -38,6 +39,24 @@ def test_health_and_capabilities():
         "contractVersions": ["finsim/v1"],
     }
     assert "ACCOUNT_DEBIT" in client.get("/finsim/v1/institution/capabilities").json()["capabilities"]
+
+
+def test_every_reply_names_the_store_and_a_restarted_bank_another_one():
+    store_id = client.get("/finsim/v1/institution/health").headers.get("FinSim-Store-Id", "")
+    assert re.fullmatch(r"[!-+\--~]{1,64}", store_id)
+    key = {"Idempotency-Key": "store-001"}
+    for response in [
+        client.get("/finsim/v1/institution/capabilities"),
+        client.post("/finsim/v1/payments", headers=key, json=payload()),
+        client.post("/finsim/v1/payments", headers=key, json={}),
+        client.post("/finsim/v1/payments", headers={**key, "Content-Type": "text/plain"}, content="{}"),
+        client.get("/finsim/v1/payments/missing?leg=DEBIT"),
+        client.get("/invalid-endpoint"),
+        client.put("/finsim/v1/payments", json={}),
+    ]:
+        assert response.headers.get_list("FinSim-Store-Id") == [store_id], response.request.url
+    bank.__init__()
+    assert client.get("/finsim/v1/institution/health").headers["FinSim-Store-Id"] != store_id
 
 
 def test_debit_credit_and_status():

@@ -42,6 +42,8 @@ public final class AuthorizationDtos {
   public record AuthorizationResponse(
       String authorizationId,
       String networkId,
+      @Schema(description = "The simulation run the hold belongs to. Older servers omit it.")
+          String simulationRunId,
       AccountRefDto from,
       AccountRefDto to,
       String currency,

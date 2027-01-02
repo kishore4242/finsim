@@ -80,6 +80,19 @@ export default function UnknownReconciliationPage() {
 
       <section className="space-y-3">
         <h2 className="type-heading">Read the trace before acting</h2>
+        <p>
+          A <code>409 CONCURRENT_MODIFICATION</code> leaves the outcome uncertain. Check the original transfer.
+          If you retry a keyed payment, keep the payload, key and simulation run unchanged.
+          After a reset or restore the same key can start a new payment.
+        </p>
+        <p>
+          Resolve can claim a stale <code>IN_PROGRESS</code> transfer. If the original request
+          still runs, it moves no more money or cash. While a call to a bank or an ATM is under
+          way, Resolve leaves the transfer alone. See the{" "}
+          <a className="underline" href={`${REPO_BLOB}/docs/known-limitations.md#stale-payment-recovery`}>
+            two cases in which a call can still arrive late
+          </a>.
+        </p>
         <p>Save the transaction ID. For an uncertain debit, check the sender first. For a confirmed debit with a missing credit reply, check the recipient. Resolve uses the existing transfer. A new key can start a separate payment.</p>
         <p>Try the <a className="underline" href="/quickstart#demo">lost credit exercise</a>. Expect UNKNOWN, then a successful status lookup and COMPLETED. The recipient balance stays at $550 after resolution in a fresh Demo tab.</p>
         <p>
@@ -88,6 +101,12 @@ export default function UnknownReconciliationPage() {
           <code>UNKNOWN</code> without issuing another debit, credit, or reversal (
           <a className="underline" href={`${REPO_ISSUES}/305`}>#305</a> /{" "}
           <a className="underline" href={`${REPO_BLOB}/docs/contract-v1.md`}>contract-v1.md</a>).
+        </p>
+        <p>
+          A bank that lost its data reports a payment that it applied as missing. If the bank sends a{" "}
+          <a className="underline" href={`${REPO_BLOB}/docs/contract-v1.md#store-id`}>store ID</a>, FinSim
+          notices the new store, keeps the transfer <code>UNKNOWN</code> for a manual review and sends
+          nothing.
         </p>
       </section>
 

@@ -7,7 +7,6 @@ import io.github.mhnuk2007.finsim.sim.SimulationCoordinator.WorkPermit;
 import io.github.mhnuk2007.finsim.simulation.SimulationRunContext;
 import io.github.mhnuk2007.finsim.transfer.AtmWithdrawalDtos.AtmWithdrawalRequest;
 import io.github.mhnuk2007.finsim.transfer.AtmWithdrawalDtos.AtmWithdrawalResponse;
-import io.github.mhnuk2007.finsim.transfer.TransferExceptions.ConflictingDispenseOutcomeException;
 import io.github.mhnuk2007.finsim.transfer.TransferExceptions.IdempotencyConflictException;
 import io.github.mhnuk2007.finsim.transfer.TransferExceptions.InvalidTransferRequestException;
 import io.github.mhnuk2007.finsim.transfer.TransferExceptions.MissingIdempotencyKeyException;
@@ -71,10 +70,17 @@ public class AtmWithdrawalService {
 
   public TransferExecutionResult executeWithdrawal(
       String networkId, String idempotencyKey, AtmWithdrawalRequest request) {
+    return executeWithdrawal(networkId, idempotencyKey, null, request);
+  }
+
+  /** As above, but only in {@code expectedRunId}, unless it is null. */
+  public TransferExecutionResult executeWithdrawal(
+      String networkId, String idempotencyKey, String expectedRunId, AtmWithdrawalRequest request) {
     validateIdempotencyKey(idempotencyKey);
     validateRequest(networkId, request);
 
-    try (WorkPermit permit = SimulationRunContext.acquirePermitOrDefault(runContext)) {
+    try (WorkPermit permit =
+        SimulationRunContext.acquirePermitOrDefault(runContext, expectedRunId)) {
       String runId = permit.simulationRunId();
 
       Optional<TransferEntity> existingOpt =
@@ -112,7 +118,7 @@ public class AtmWithdrawalService {
     return AtmWithdrawalResponse.from(transferEntity.toDomain(stages), withdrawal);
   }
 
-  @Transactional(noRollbackFor = ConflictingDispenseOutcomeException.class)
+  // No transaction of its own: a compensation is sent to the bank in here.
   public AtmWithdrawalResponse confirmDispense(
       String transactionId, AtmDispenseResponsePayload confirmation) {
     try (WorkPermit ignored = SimulationRunContext.acquirePermitOrDefault(runContext)) {

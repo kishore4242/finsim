@@ -13,16 +13,22 @@ public record SimulationProperties(
     @DefaultValue("true") boolean controlEnabled,
     Instant baseline,
     @DefaultValue("PT5S") Duration quiesceTimeout,
-    List<BaselineBalanceProperty> baselineBalances) {
+    List<BaselineBalanceProperty> baselineBalances,
+    @DefaultValue("100") int maxSnapshots) {
 
   public record BaselineBalanceProperty(
       String institutionId, String accountReference, String amount, String currency) {}
 
   @ConstructorBinding
-  public SimulationProperties {}
+  public SimulationProperties {
+    if (maxSnapshots < 1) {
+      throw new IllegalArgumentException(
+          "finsim.simulation.max-snapshots must be at least 1, but is " + maxSnapshots);
+    }
+  }
 
   public SimulationProperties(boolean controlEnabled, Instant baseline) {
-    this(controlEnabled, baseline, Duration.ofSeconds(5), List.of());
+    this(controlEnabled, baseline, Duration.ofSeconds(5), List.of(), 100);
   }
 
   public Instant effectiveBaseline() {

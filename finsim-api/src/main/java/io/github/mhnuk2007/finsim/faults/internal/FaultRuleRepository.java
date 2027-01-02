@@ -2,6 +2,7 @@ package io.github.mhnuk2007.finsim.faults.internal;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -28,14 +29,16 @@ public interface FaultRuleRepository extends JpaRepository<FaultRuleEntity, Stri
   @Query(
       "UPDATE FaultRuleEntity f "
           + "SET f.remainingCount = f.remainingCount - 1, f.version = f.version + 1, f.updatedAt = :now "
-          + "WHERE f.id = :id AND f.remainingCount IS NOT NULL AND f.remainingCount > 0")
-  int decrementRemainingCountIfPositive(@Param("id") String id, @Param("now") Instant now);
+          + "WHERE f.id = :id AND f.instanceId = :instanceId "
+          + "AND f.remainingCount IS NOT NULL AND f.remainingCount > 0")
+  int decrementRemainingCountIfPositive(
+      @Param("id") String id, @Param("instanceId") UUID instanceId, @Param("now") Instant now);
 
   @Modifying(flushAutomatically = true, clearAutomatically = true)
   @Query(
       "UPDATE FaultRuleEntity f "
           + "SET f.remainingCount = f.remainingCount + 1, f.version = f.version + 1, f.updatedAt = :now "
-          + "WHERE f.id = :id AND f.createdAt = :createdAt AND f.remainingCount IS NOT NULL")
+          + "WHERE f.id = :id AND f.instanceId = :instanceId AND f.remainingCount IS NOT NULL")
   int incrementRemainingCount(
-      @Param("id") String id, @Param("createdAt") Instant createdAt, @Param("now") Instant now);
+      @Param("id") String id, @Param("instanceId") UUID instanceId, @Param("now") Instant now);
 }

@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -25,6 +27,65 @@ class ParticipantVerifierTest {
   @Test
   void conformingParticipantPassesWithoutDuplicateEffects() throws Exception {
     AtomicInteger effects = new AtomicInteger();
+    var result = verify(effects, request -> List.of());
+    assertThat(result.phases()).hasSize(8);
+    assertThat(result.passed()).isTrue();
+    assertThat(effects).hasValue(2);
+    assertThat(ContractJson.parse(ParticipantVerifier.json(result))).isInstanceOf(Map.class);
+  }
+
+  @Test
+  void participantWithOneStoreIdOnEveryReplyPasses() throws Exception {
+    assertThat(verify(new AtomicInteger(), request -> List.of("store-1")).passed()).isTrue();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "two words", "store-1,store-2", "st\u00f6re"})
+  void invalidStoreIdFails(String storeId) throws Exception {
+    assertStoreIdFailure(request -> List.of(storeId), "/institution/health");
+  }
+
+  @Test
+  void storeIdOfMoreThan64CharactersFails() throws Exception {
+    assertThat(verify(new AtomicInteger(), request -> List.of("s".repeat(64))).passed()).isTrue();
+    server.stop(0);
+    assertStoreIdFailure(request -> List.of("s".repeat(65)), "/institution/health");
+  }
+
+  @Test
+  void repeatedStoreIdFails() throws Exception {
+    assertStoreIdFailure(request -> List.of("store-1", "store-1"), "/institution/health");
+  }
+
+  @Test
+  void storeIdThatChangesFails() throws Exception {
+    assertStoreIdFailure(
+        request -> List.of(request.startsWith("GET /finsim/v1/payments/") ? "store-2" : "store-1"),
+        "/finsim/v1/payments/");
+  }
+
+  @Test
+  void storeIdMissingFromSomeRepliesFails() throws Exception {
+    assertStoreIdFailure(
+        request -> request.startsWith("GET /finsim/v1/payments/") ? List.of() : List.of("store-1"),
+        "/finsim/v1/payments/");
+    server.stop(0);
+    assertStoreIdFailure(
+        request -> request.endsWith("/health") ? List.of() : List.of("store-1"), "/capabilities");
+  }
+
+  private void assertStoreIdFailure(Function<String, List<String>> storeIds, String failingEndpoint)
+      throws Exception {
+    var result = verify(new AtomicInteger(), storeIds);
+    assertThat(result.passed()).isFalse();
+    assertThat(result.phases().stream().flatMap(p -> p.details().stream()))
+        .allSatisfy(d -> assertThat(d).contains("FinSim-Store-Id"))
+        .anySatisfy(d -> assertThat(d).startsWith("FAIL").contains(failingEndpoint));
+  }
+
+  /** Runs the verifier against a conforming bank that sends the given store IDs. */
+  private ParticipantVerifier.Result verify(
+      AtomicInteger effects, Function<String, List<String>> storeIds) throws Exception {
     Map<String, String> keys = new HashMap<>();
     Map<String, Map<String, Object>> legs = new HashMap<>();
     server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
@@ -137,18 +198,15 @@ class ParticipantVerifierTest {
           }
           byte[] bytes = ContractJson.write(body).getBytes(StandardCharsets.UTF_8);
           exchange.getResponseHeaders().add("Content-Type", "application/json");
+          for (String storeId : storeIds.apply(method + " " + path))
+            exchange.getResponseHeaders().add("FinSim-Store-Id", storeId);
           exchange.sendResponseHeaders(status, bytes.length);
           exchange.getResponseBody().write(bytes);
           exchange.close();
         });
     server.start();
-    var result =
-        new ParticipantVerifier("http://localhost:" + server.getAddress().getPort(), 5000, false)
-            .run();
-    assertThat(result.phases()).hasSize(8);
-    assertThat(result.passed()).isTrue();
-    assertThat(effects).hasValue(2);
-    assertThat(ContractJson.parse(ParticipantVerifier.json(result))).isInstanceOf(Map.class);
+    return new ParticipantVerifier("http://localhost:" + server.getAddress().getPort(), 5000, false)
+        .run();
   }
 
   @Test
@@ -198,6 +256,23 @@ class ParticipantVerifierTest {
             .run();
     assertThat(result.phases().get(0).details())
         .anySatisfy(s -> assertThat(s).contains(" request={} response=200 "));
+  }
+
+  /** A server that refuses the upgrade may drop the body of the request, as uvicorn does. */
+  @Test
+  void requestsDoNotAskForAnUpgradeToHttp2() throws Exception {
+    List<String> upgrades = new CopyOnWriteArrayList<>();
+    server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          upgrades.addAll(exchange.getRequestHeaders().getOrDefault("Upgrade", List.of()));
+          exchange.sendResponseHeaders(404, -1);
+          exchange.close();
+        });
+    server.start();
+    new ParticipantVerifier("http://localhost:" + server.getAddress().getPort(), 5000, false).run();
+    assertThat(upgrades).isEmpty();
   }
 
   @Test

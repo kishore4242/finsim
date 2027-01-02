@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import Decimal from "decimal.js";
 import type { ErrorBody, Outcome, PaymentLegRequest, PaymentLegResult, Direction } from "./types.js";
 
@@ -24,6 +25,8 @@ function fingerprint(request: PaymentLegRequest): string {
 }
 
 export class Bank {
+  /** The store lives in memory, so each start is a new one with a new ID. */
+  readonly storeId = randomUUID();
   private balances = new Map<string, Decimal>([
     ["ACC-1", new Money("1000.00")],
     ["ACC-2", new Money("250.00")],

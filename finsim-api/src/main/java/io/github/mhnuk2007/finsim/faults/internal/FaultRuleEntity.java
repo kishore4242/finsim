@@ -11,6 +11,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Instant;
+import java.util.UUID;
 
 @Entity
 @Table(name = "fault_rules")
@@ -52,6 +53,10 @@ public class FaultRuleEntity {
 
   @Column(name = "registration_order", nullable = false, updatable = false)
   private long registrationOrder;
+
+  /** Tells this row from one that had, or will have, the same rule ID. */
+  @Column(name = "instance_id", nullable = false, updatable = false)
+  private UUID instanceId;
 
   @Column(name = "created_at", nullable = false)
   private Instant createdAt;
@@ -121,6 +126,7 @@ public class FaultRuleEntity {
       Instant now,
       long registrationOrder) {
     this.registrationOrder = registrationOrder;
+    this.instanceId = UUID.randomUUID();
     this.id = id;
     this.targetInstitution = targetInstitution;
     this.faultType = faultType;
@@ -185,6 +191,10 @@ public class FaultRuleEntity {
 
   public long getRegistrationOrder() {
     return registrationOrder;
+  }
+
+  public UUID getInstanceId() {
+    return instanceId;
   }
 
   public Instant getCreatedAt() {

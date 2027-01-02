@@ -2,22 +2,28 @@ package io.github.mhnuk2007.finsim;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.when;
 
 import io.github.mhnuk2007.finsim.core.Transfer;
 import io.github.mhnuk2007.finsim.core.TransferState;
 import io.github.mhnuk2007.finsim.faults.FaultRuleDto;
 import io.github.mhnuk2007.finsim.faults.FaultService;
+import io.github.mhnuk2007.finsim.faults.internal.FaultRuleRepository;
 import io.github.mhnuk2007.finsim.registry.Capability;
 import io.github.mhnuk2007.finsim.registry.InstitutionType;
 import io.github.mhnuk2007.finsim.registry.RegisterInstitution;
 import io.github.mhnuk2007.finsim.registry.Registry;
 import io.github.mhnuk2007.finsim.sim.FaultBehavior;
 import io.github.mhnuk2007.finsim.sim.FaultType;
+import io.github.mhnuk2007.finsim.simulation.SimulationLifecycleService;
 import io.github.mhnuk2007.finsim.transfer.AtmWithdrawalDtos.AtmWithdrawalRequest;
 import io.github.mhnuk2007.finsim.transfer.AtmWithdrawalService;
 import io.github.mhnuk2007.finsim.transfer.TransferDtos.AccountRefDto;
@@ -31,6 +37,11 @@ import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.AtmDispens
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.LegResponsePayload;
 import io.github.mhnuk2007.finsim.transfer.internal.ParticipantClient.PaymentCallOutcome;
 import io.github.mhnuk2007.finsim.transfer.internal.TransferPersistenceHelper;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -40,6 +51,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.mockito.stubbing.Answer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -47,6 +59,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -57,13 +70,17 @@ class FaultCountPersistenceTests {
 
   private static final String ATM = "atm-fault-count";
   private static final String ATM_URL = "http://localhost:9015";
+  private static final Duration WAIT = Duration.ofSeconds(30);
 
   @MockitoBean ParticipantClient participantClient;
   @MockitoSpyBean TransferPersistenceHelper persistence;
+  @MockitoSpyBean FaultRuleRepository rules;
   @Autowired FaultService faults;
   @Autowired TransferService transfers;
   @Autowired AtmWithdrawalService withdrawals;
   @Autowired Registry registry;
+  @Autowired SimulationLifecycleService lifecycle;
+  @Autowired PlatformTransactionManager transactions;
 
   @BeforeEach
   void setUp() {
@@ -146,20 +163,33 @@ class FaultCountPersistenceTests {
   }
 
   @Test
-  @DisplayName("A confirmation that rolls back as a whole doesn't give its fault back twice")
-  void rolledBackConfirmationKeepsTheCountAsItWas() {
+  @DisplayName("A confirmation whose compensation could not be saved gives its fault back")
+  void unsavedCompensationGivesTheCountBack() {
     register(ATM, FaultType.TIMEOUT, null, null);
     String id = withdraw().getId();
     String fault = register("bank-a", FaultType.TIMEOUT, null, "COMPENSATE_UNFULFILLED");
     var partial = dispensed(id, "80.00", "120.00", "PARTIALLY_DISPENSED");
-    failTheNextSaveOf(TransferState.UNKNOWN);
+    // The first save is the one of the outcome, before the compensation is sent.
+    onTheNextSaveOf(
+        TransferState.UNKNOWN,
+        save -> {
+          Object saved = save.callRealMethod();
+          failTheNextSaveOf(TransferState.UNKNOWN);
+          return saved;
+        });
 
     assertThatThrownBy(() -> withdrawals.confirmDispense(id, partial))
         .isInstanceOf(DataAccessResourceFailureException.class);
     assertThat(remaining(fault)).isEqualTo(1);
 
-    withdrawals.confirmDispense(id, partial);
+    assertThat(transfers.resolveTransfer(id).getState()).isEqualTo(TransferState.UNKNOWN);
     assertThat(remaining(fault)).isZero();
+    when(participantClient.queryLegStatus(any(), eq(id + "-adj"), eq("CREDIT")))
+        .thenReturn(
+            Optional.of(
+                new LegResponsePayload(
+                    id + "-adj", "CREDIT", "COMPLETED", null, "ack", "SYNTHETIC")));
+    assertThat(transfers.resolveTransfer(id).getState()).isEqualTo(TransferState.COMPLETED);
   }
 
   @Test
@@ -229,6 +259,118 @@ class FaultCountPersistenceTests {
   }
 
   @Test
+  @DisplayName("A rule replaced by an identical one while its use is unsaved keeps its own count")
+  void identicalRuleKeepsItsOwnCount() {
+    String fault = register("bank-b", FaultType.TIMEOUT, null, null);
+    var saved = faults.snapshotActiveRules();
+    var direct = withoutCoordinator();
+    direct.replaceRules(saved);
+    List<Runnable> replacements =
+        List.of(
+            () -> direct.replaceRules(saved),
+            () -> {
+              direct.replaceRules(saved);
+              direct.replaceRules(saved);
+            },
+            () -> {
+              direct.delete(fault);
+              direct.replaceRules(saved);
+            });
+
+    for (Runnable replacement : replacements) {
+      var before = rules.findById(fault).orElseThrow();
+      try (var ignored = direct.trackUses()) {
+        assertThat(direct.evaluateOutboundCall("bank-b").triggered()).isTrue();
+        replacement.run();
+      }
+      var after = rules.findById(fault).orElseThrow();
+      assertThat(after.getCreatedAt()).isEqualTo(before.getCreatedAt());
+      assertThat(after.getRegistrationOrder()).isEqualTo(before.getRegistrationOrder());
+      assertThat(after.getRemainingCount()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  @DisplayName("An evaluation counts on the rule that replaced the one it chose, and gives it back")
+  void ruleReplacedBeforeTheCountIsReserved() {
+    String fault = register("bank-b", FaultType.TIMEOUT, null, null);
+    var saved = faults.snapshotActiveRules();
+    var direct = withoutCoordinator();
+    UUID chosen = rules.findById(fault).orElseThrow().getInstanceId();
+    beforeTheNextReservation(() -> direct.replaceRules(saved));
+
+    UUID replacement;
+    try (var ignored = direct.trackUses()) {
+      assertThat(direct.evaluateOutboundCall("bank-b").triggered()).isTrue();
+      var row = rules.findById(fault).orElseThrow();
+      replacement = row.getInstanceId();
+      assertThat(row.getRemainingCount()).isZero();
+    }
+
+    assertThat(replacement).isNotEqualTo(chosen);
+    InOrder order = inOrder(rules);
+    order.verify(rules).decrementRemainingCountIfPositive(eq(fault), eq(chosen), any());
+    order.verify(rules).decrementRemainingCountIfPositive(eq(fault), eq(replacement), any());
+    order.verify(rules).incrementRemainingCount(eq(fault), eq(replacement), any());
+    assertThat(remaining(fault)).isEqualTo(1);
+    assertThat(direct.evaluateOutboundCall("bank-b").triggered()).isTrue();
+    assertThat(direct.evaluateOutboundCall("bank-b").triggered()).isFalse();
+  }
+
+  @Test
+  @DisplayName("An evaluation leaves alone a rule of the same ID that no longer applies to it")
+  void ruleReplacedByOneForAnotherBankKeepsItsCount() {
+    String fault = register("bank-b", FaultType.TIMEOUT, null, null);
+    var direct = withoutCoordinator();
+    var elsewhere =
+        new FaultRuleDto(
+            fault,
+            "bank-a",
+            FaultType.TIMEOUT,
+            null,
+            1.0,
+            1,
+            null,
+            null,
+            FaultBehavior.BEFORE_PROCESSING);
+    beforeTheNextReservation(() -> direct.replaceRules(List.of(elsewhere)));
+
+    assertThat(direct.evaluateOutboundCall("bank-b").triggered()).isFalse();
+
+    assertThat(remaining(fault)).isEqualTo(1);
+    assertThat(direct.evaluateOutboundCall("bank-a").triggered()).isTrue();
+  }
+
+  @Test
+  @DisplayName("A restore waits for a transfer in flight, whose count comes back before it starts")
+  void restoreStartsAfterTheCountIsBack() {
+    // A run with an unresolved transfer, as other tests leave one, cannot be captured.
+    lifecycle.resetToBaseline();
+    String fault = register("bank-b", FaultType.TIMEOUT, null, null);
+    String snapshot = lifecycle.captureSnapshot("fault-count", null).snapshotId();
+    AtomicReference<CompletableFuture<?>> restore = new AtomicReference<>();
+    failTheNextSaveOf(
+        TransferState.UNKNOWN,
+        () -> {
+          restore.set(CompletableFuture.runAsync(() -> lifecycle.restoreSnapshot(snapshot)));
+          await().atMost(WAIT).until(() -> lifecycle.status().draining() || restore.get().isDone());
+          assertThat(restore.get()).isNotDone();
+          assertThat(rules.findById(fault).orElseThrow().getRemainingCount()).isZero();
+        });
+    clearInvocations(rules);
+
+    assertThatThrownBy(this::transfer).isInstanceOf(DataAccessResourceFailureException.class);
+    assertThat(restore.get()).succeedsWithin(WAIT);
+
+    InOrder order = inOrder(rules);
+    order.verify(rules).incrementRemainingCount(eq(fault), any(), any());
+    order.verify(rules).deleteAllInBatch();
+    assertThat(transfer().getState()).isEqualTo(TransferState.UNKNOWN);
+    assertThat(remaining(fault)).isZero();
+    assertThat(transfer().getState()).isEqualTo(TransferState.COMPLETED);
+  }
+
+  @Test
   @DisplayName("A resolve of a withdrawal that could not be saved gives its fault back")
   void unsavedWithdrawalResolveGivesTheCountBack() {
     register(ATM, FaultType.TIMEOUT, null, "ATM_DISPENSE");
@@ -251,14 +393,38 @@ class FaultCountPersistenceTests {
     failTheNextSaveOf(state, () -> {});
   }
 
+  /** Without the coordinator, which makes a restore wait for the operations in flight. */
+  private FaultService withoutCoordinator() {
+    return new FaultService(
+        rules, Clock.fixed(Instant.parse("2026-12-31T12:00:00Z"), ZoneOffset.UTC), transactions);
+  }
+
+  /** {@code meanwhile} commits after the evaluation has read the rules and chosen one. */
+  private void beforeTheNextReservation(Runnable meanwhile) {
+    // The repository is an interface: the spy forwards its calls, so there is no real method.
+    Answer<?> forward = mockingDetails(rules).getMockCreationSettings().getDefaultAnswer();
+    doAnswer(
+            reservation -> {
+              runMeanwhile(meanwhile);
+              return forward.answer(reservation);
+            })
+        .doAnswer(forward)
+        .when(rules)
+        .decrementRemainingCountIfPositive(any(), any(), any());
+  }
+
   /** {@code meanwhile} runs on a thread of its own, outside the transaction of the save. */
   private void failTheNextSaveOf(TransferState state, Runnable meanwhile) {
     onTheNextSaveOf(
         state,
         save -> {
-          CompletableFuture.runAsync(meanwhile).join();
+          runMeanwhile(meanwhile);
           throw new DataAccessResourceFailureException("connection lost");
         });
+  }
+
+  private static void runMeanwhile(Runnable work) {
+    assertThat(CompletableFuture.runAsync(work)).succeedsWithin(WAIT);
   }
 
   private void onTheNextSaveOf(TransferState state, Answer<?> answer) {

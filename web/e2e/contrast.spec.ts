@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import { FakeSimulation } from "../src/test/fakeSimulation";
+import { connect } from "./fixtures";
 
 const LESSON = "/?tab=workbench&mode=demo&lesson=lost-reply";
 
@@ -130,6 +132,28 @@ const SCANS: { name: string; open: (page: Page) => Promise<void> }[] = [
       await visit(page, "/?tab=workbench");
       await page.getByRole("button", { name: /Virtual/ }).click();
       await expect(page.getByRole("dialog", { name: "Virtual Clock Controls" })).toBeVisible();
+      await page.getByLabel("Snapshot name").fill("start");
+      await page.getByRole("button", { name: "Save Snapshot" }).click();
+      await expect(page.getByRole("button", { name: "Restore start" })).toBeEnabled();
+      await toastsGone(page);
+    },
+  },
+  {
+    name: "Virtual Clock panel of a full server with history",
+    open: async (page) => {
+      const server = new FakeSimulation();
+      const snapshot = { sourceRunId: "run-1", virtualTimestamp: "2026-01-01T00:00:00Z" };
+      server.snapshots.push(
+        { ...snapshot, snapshotId: "snap-1", name: "older", bootId: "boot-0" },
+        { ...snapshot, snapshotId: "snap-2", name: "start", bootId: "boot-1" },
+      );
+      server.snapshotLimit = 1;
+      await connect(page, server);
+      await visit(page, "/?mode=live&tab=workbench");
+      await page.getByRole("button", { name: /Virtual/ }).click();
+      await expect(page.getByText(/^1 of 1 places taken/)).toBeVisible();
+      await page.getByText("History (1)").click();
+      await expect(page.getByRole("list", { name: "Snapshot history" })).toBeVisible();
     },
   },
   {

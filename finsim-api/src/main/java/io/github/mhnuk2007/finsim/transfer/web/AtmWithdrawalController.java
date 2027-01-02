@@ -1,5 +1,6 @@
 package io.github.mhnuk2007.finsim.transfer.web;
 
+import io.github.mhnuk2007.finsim.simulation.SimulationRunContext;
 import io.github.mhnuk2007.finsim.transfer.AtmWithdrawalDtos.AtmWithdrawalRequest;
 import io.github.mhnuk2007.finsim.transfer.AtmWithdrawalDtos.AtmWithdrawalResponse;
 import io.github.mhnuk2007.finsim.transfer.AtmWithdrawalService;
@@ -40,9 +41,12 @@ public class AtmWithdrawalController {
       @Parameter(description = "Client idempotency key")
           @RequestHeader(value = "Idempotency-Key", required = false)
           String idempotencyKey,
+      @Parameter(description = "Execute the request only in this simulation run")
+          @RequestHeader(value = SimulationRunContext.EXPECTED_RUN_HEADER, required = false)
+          String expectedRunId,
       @RequestBody AtmWithdrawalRequest request) {
     TransferExecutionResult result =
-        withdrawalService.executeWithdrawal(networkId, idempotencyKey, request);
+        withdrawalService.executeWithdrawal(networkId, idempotencyKey, expectedRunId, request);
     TransferResponse response = TransferResponse.from(result.transfer());
     if (result.isReplay()) {
       return ResponseEntity.ok(response);

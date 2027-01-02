@@ -38,6 +38,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -99,6 +101,7 @@ class AuthorizationLifecycleIntegrationTests {
     assertThat(created.statusCode()).isEqualTo(201);
     String id = JsonPath.read(created.body(), "$.authorizationId");
     assertThat(created.headers().firstValue("Location")).contains(AUTHORIZATIONS + "/" + id);
+    assertThat(JsonPath.<String>read(created.body(), "$.simulationRunId")).isEqualTo(runId());
     var capture =
         post(
             AUTHORIZATIONS + "/" + id + "/capture",
@@ -282,7 +285,38 @@ class AuthorizationLifecycleIntegrationTests {
   }
 
   @Test
-  void snapshotReplayRestoresOneExpiryAndLeavesBothRunsAuditable() {
+  void authorizationOfAnEndedRunStaysReadableAndClosed() throws Exception {
+    String id = authorize("PT2H");
+    String captureId =
+        authorizations
+            .capture(id, "capture-001", new CaptureRequest("140", false))
+            .captureTransferId();
+    String endedRun = runId();
+
+    // What a restart and a replacement host with the restored database have in common.
+    lifecycle.initializeOnStartup();
+
+    assertThat(runId()).isNotEqualTo(endedRun);
+    var answer = get(AUTHORIZATIONS + "/" + id);
+    assertThat(answer.statusCode()).isEqualTo(200);
+    assertThat(JsonPath.<String>read(answer.body(), "$.simulationRunId")).isEqualTo(endedRun);
+    assertThat(JsonPath.<String>read(answer.body(), "$.state")).isEqualTo("PARTIALLY_CAPTURED");
+    assertThat(JsonPath.<String>read(answer.body(), "$.capturedAmount")).isEqualTo("140.00000000");
+    assertThat(JsonPath.<String>read(answer.body(), "$.remainingHold")).isEqualTo("60.00000000");
+    assertThat(JsonPath.<List<String>>read(answer.body(), "$.captureTransferIds"))
+        .containsExactly(captureId);
+
+    assertThat(post(AUTHORIZATIONS + "/" + id + "/capture", "capture-002", "{}").statusCode())
+        .isEqualTo(409);
+    assertThat(post(AUTHORIZATIONS + "/" + id + "/void", "void-00001", "").statusCode())
+        .isEqualTo(409);
+    assertThat(get(AUTHORIZATIONS + "/" + id).body()).isEqualTo(answer.body());
+    assertThat(balance().reservedBalance()).isZero();
+    assertThat(get(AUTHORIZATIONS + "/unknown").statusCode()).isEqualTo(404);
+  }
+
+  @Test
+  void snapshotReplayRestoresOneExpiryAndLeavesBothRunsAuditable() throws Exception {
     String id = authorize("PT2H");
     AuthorizationResponse partiallyCaptured =
         authorizations.capture(id, "capture-001", new CaptureRequest("60", false));
@@ -293,7 +327,7 @@ class AuthorizationLifecycleIntegrationTests {
         .isEqualTo(AuthorizationState.VOIDED);
     assertThat(balance().reservedBalance()).isZero();
     lifecycle.resetToBaseline();
-    assertThatThrownBy(() -> authorizations.get(id)).isInstanceOf(AuthorizationException.class);
+    assertThat(get(AUTHORIZATIONS + "/" + id).body()).contains(originalRun, "VOIDED");
 
     for (int replay = 0; replay < 2; replay++) {
       lifecycle.restoreSnapshot(snapshotId);
@@ -313,6 +347,65 @@ class AuthorizationLifecycleIntegrationTests {
               ex -> assertThat(ex.code()).isEqualTo("AUTHORIZATION_EXPIRED"));
     }
     assertHoldCapture(originalRun, partiallyCaptured.captureTransferId());
+    String lastRun = runId();
+    lifecycle.resetToBaseline();
+    assertThat(get(AUTHORIZATIONS + "/" + id).body()).contains(lastRun, "EXPIRED");
+  }
+
+  @Test
+  void eachRunThatHasAnAuthorizationCanBeReadWithItsOwnCaptures() throws Exception {
+    String id = authorize("PT2H");
+    String snapshotId = lifecycle.captureSnapshot("no capture yet", null).snapshotId();
+    List<String> runs = new ArrayList<>();
+    List<String> captures = new ArrayList<>();
+    for (String amount : List.of("10", "20", "30")) {
+      if (!runs.isEmpty()) {
+        lifecycle.restoreSnapshot(snapshotId);
+      }
+      runs.add(runId());
+      captures.add(
+          authorizations
+              .capture(id, "capture-001", new CaptureRequest(amount, false))
+              .captureTransferId());
+    }
+    String path = AUTHORIZATIONS + "/" + id;
+    assertThat(JsonPath.<String>read(get(path).body(), "$.simulationRunId")).isEqualTo(runs.get(2));
+
+    for (boolean ended : List.of(false, true)) {
+      if (ended) {
+        lifecycle.resetToBaseline();
+      }
+      for (int run = 0; run < runs.size(); run++) {
+        var answer = get(path + "?simulationRunId=" + runs.get(run));
+        assertThat(answer.statusCode()).isEqualTo(200);
+        assertThat(JsonPath.<String>read(answer.body(), "$.simulationRunId"))
+            .isEqualTo(runs.get(run));
+        assertThat(JsonPath.<String>read(answer.body(), "$.capturedAmount"))
+            .isEqualTo((run + 1) + "0.00000000");
+        assertThat(JsonPath.<List<String>>read(answer.body(), "$.captureTransferIds"))
+            .containsExactly(captures.get(run));
+      }
+    }
+    // The active run does not have it, and no other run answers in its place.
+    assertThat(get(path + "?simulationRunId=" + runId()).statusCode()).isEqualTo(404);
+
+    for (String invalid : List.of("", "%20%20", "r".repeat(65))) {
+      var refused = get(path + "?simulationRunId=" + invalid);
+      assertThat(refused.statusCode()).as("simulationRunId=%s", invalid).isEqualTo(400);
+      assertThat(JsonPath.<String>read(refused.body(), "$.code")).isEqualTo("INVALID_REQUEST");
+    }
+    assertThat(get(path + "?simulationRunId=" + "r".repeat(64)).statusCode()).isEqualTo(404);
+
+    // Copies with one timestamp: the answer does not follow the order of the rows in the table.
+    jdbc.update("UPDATE authorizations SET created_at = now() WHERE id = ?", id);
+    String last = runs.stream().max(Comparator.naturalOrder()).orElseThrow();
+    for (String rewritten : runs) {
+      jdbc.update(
+          "UPDATE authorizations SET updated_at = now() WHERE simulation_run_id = ? AND id = ?",
+          rewritten,
+          id);
+      assertThat(JsonPath.<String>read(get(path).body(), "$.simulationRunId")).isEqualTo(last);
+    }
   }
 
   @Test
@@ -465,6 +558,12 @@ class AuthorizationLifecycleIntegrationTests {
     assertThat(balance().reservedBalance()).isZero();
     assertHoldCapture(runId(), tx.get());
     verify(participant, times(2)).applyLeg(anyString(), anyString(), any());
+  }
+
+  private HttpResponse<String> get(String path) throws Exception {
+    return http.send(
+        HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).build(),
+        HttpResponse.BodyHandlers.ofString());
   }
 
   private HttpResponse<String> post(String path, String key, String body) throws Exception {

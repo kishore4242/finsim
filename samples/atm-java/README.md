@@ -16,6 +16,8 @@ Default port: `9005`.
 - `POST /finsim/v1/atm/dispenses` (requires `Idempotency-Key` 8–128 chars)
 - `GET /finsim/v1/atm/dispenses/{transactionId}`
 
+Every reply has the header `FinSim-Store-Id`. The dispense records live in memory, so each start and each reset of the cassettes makes a new ID. FinSim then does not take a `404` as proof that no cash was paid out, and compensates nothing by itself.
+
 ## Sample Inspection & Fault Simulation Helpers (non-contract)
 - `GET /sample/cassettes` — view physical note counts per denomination and total cash remaining
 - `POST /sample/cassettes/reset` — reset cassette stock, dispensed history, and armed hardware faults

@@ -80,8 +80,9 @@ When physical confirmation establishes `unfulfilledAmount > 0` (`PARTIALLY_DISPE
 
 **Failure handling on the compensating `CREDIT` leg:**
 
-- **Transport timeout / `5xx`:** Withdrawal transitions to `TransferState.UNKNOWN` with `pendingAction: COMPENSATE_UNFULFILLED`, preserving `unfulfilledAmount` in `atm_withdrawals`. Subsequent `POST /api/v1/transfers/{id}/resolve` calls query `GET /finsim/v1/payments/{transactionId}-adj?leg=CREDIT` at the issuing bank and resend with the exact same `finsim:adjustment:<transactionId>:reversal` key if `404 LEG_NOT_FOUND`.
-- **Definitive `422 REJECTED` (e.g., account closed `AC04` before compensation):** Withdrawal stays in `TransferState.UNKNOWN` with **`needsManualReview = true`**, `reasonCode` preserved, and `emittedBy = SOURCE`, matching ADR 0001's no-silent-loss guarantee.
+- **Transport timeout / `5xx`:** Withdrawal transitions to `TransferState.UNKNOWN` with `pendingAction: COMPENSATE_UNFULFILLED`, preserving `unfulfilledAmount` in `atm_withdrawals`. Subsequent `POST /api/v1/transfers/{id}/resolve` calls query `GET /finsim/v1/payments/{transactionId}-adj?leg=CREDIT` at the issuing bank and resend with the exact same `finsim:adjustment:<transactionId>:reversal` key if `404 LEG_NOT_FOUND`. A bank without `STATUS_QUERY` gets a [check of its store](#7-replaced-stores) instead of that query.
+- **`409 IDEMPOTENCY_CONFLICT`:** no rejection ([ADR 0001](0001-resolving-unknown-transfers.md#idempotency-conflicts)). For a compensation the withdrawal stays `UNKNOWN` with `COMPENSATE_UNFULFILLED` and `needsManualReview = true`, and the next `resolve` asks the bank for `{id}-adj` again. A later timeout does not clear the flag. A bank without `STATUS_QUERY` can't be asked, so `resolve` does not send it the credit again, and the flag stays until a person has checked its records. For a dispense the withdrawal stays `UNKNOWN` with `QUERY_DISPENSE` and is not compensated before the ATM has reported the outcome.
+- **Definitive `422 REJECTED` (e.g., account closed `AC04` before compensation):** Withdrawal stays in `TransferState.UNKNOWN` with **`needsManualReview = true`**, `reasonCode` preserved, and `emittedBy = SOURCE`, matching ADR 0001's no-silent-loss guarantee. FinSim never sends that credit again, whether the bank then answers a status query with `404` or declares no `STATUS_QUERY`. Only a `COMPLETED` in the bank's own record still settles the withdrawal. The stage history has that rejection as `COMPENSATING_CREDIT_REJECTED`, whatever its reason code. If FinSim itself refused the bank's address, it sent nothing and saves `COMPENSATING_CREDIT_NOT_SENT` instead: the withdrawal needs a manual review too, and the next `resolve` can still send the credit. Versions before this distinction saved both alike, so their rejections all count as the bank's.
 
 ### 5. Mapping withdrawals to `transfers`, `TransferState`, `PendingAction`, and traces
 
@@ -111,6 +112,10 @@ To satisfy `transfer_trace_events.transfer_id REFERENCES transfers(id) ON DELETE
 
 *(Safety rationale: unlike bank-to-bank `RETRY_CREDIT` in [ADR 0001](0001-resolving-unknown-transfers.md), `/resolve` never re-sends a physical dispense command on ATM `404`, because ejecting cash asynchronously after a customer session timed out creates real-world loss. Instead, `404` on ATM status proves `$0` dispensed and triggers full compensation.)*
 
+*(Every `404` in this table counts only as [Replaced stores](#7-replaced-stores) describes. That section also says what happens instead of the compensation queries at a bank without `STATUS_QUERY`.)*
+
+- **No dispense after a compensation:** a withdrawal follows the [ownership rule of ADR 0001](0001-resolving-unknown-transfers.md#who-may-move-the-money-of-a-transfer). A first request that `/resolve` has overtaken does not send its dispense, also when a simulated delay ends later. While a dispense is under way, `/resolve` does not take the withdrawal over, so it neither asks for the dispense nor compensates it. Once the dispense has been answered or has timed out, the table above applies. Its `404` row takes the ATM's answer as final: a dispense command that reaches the ATM only after that answer, from the network or from another API process, can still pay out cash for a compensated withdrawal. ADR 0001 names both cases. FinSim saves the physical outcome, with `COMPENSATE_UNFULFILLED` as the pending action of an `UNKNOWN` withdrawal, before it sends the compensating `CREDIT`.
+
 - **Trace events:** Record `WITHDRAWAL_REQUESTED`, `DEBIT_COMMITTED`, `DISPENSE_STATUS_CONFIRMED`, and `COMPENSATING_CREDIT_POSTED` via `TransferTraceRecorder` (`STAGE`, `OUTBOUND_CALL`, `FAULT_INJECTED`, `STATE_CHANGE`) tied to `transfers(id)`.
 
 ### 6. Fault simulation, Compose stacks, and SSRF allowlists
@@ -118,6 +123,20 @@ To satisfy `transfer_trace_events.transfer_id REFERENCES transfers(id) ON DELETE
 - Seed deterministic ATM fault injection rules via `finsim-sim` covering all 9 required failure scenarios: full dispense, mechanical jam partial dispense, pre-dispense failure, power loss after partial dispense, timeout after full dispense, lost ack after dispense, duplicate dispense confirmation, delayed notification, and cassette depletion.
 - Package the sample ATM participant (`atm-01`, port `9005`) as an independent Docker container in root `docker-compose.yml` (under an optional profile or default Compose stack, as `deploy/docker-compose.yml` was consolidated in [#247](https://github.com/mhnuk2007/finsim/pull/247)).
 - Include the ATM service hostname (`atm-01`) in `finsim.registry.internal-hosts` / `FINSIM_REGISTRY_INTERNAL_HOSTS` (`application-docker.yml`, `docker-compose.prod.yml`, `.env.example`) so `BaseUrlValidator` and `ParticipantClient` permit internal Docker bridge routing when `allow-private-addresses=false`.
+
+### 7. Replaced stores
+
+An ATM that lost its records answers `404` for cash that it paid out, and an issuing bank that lost its records answers `404` for the debit ([#563](https://github.com/mhnuk2007/finsim/issues/563)). Before the debit FinSim saves the [store ID](../contract-v1.md#store-id) of both with the withdrawal, and the rules of [ADR 0001](0001-resolving-unknown-transfers.md#replaced-stores) decide what a `404` proves. If it proves nothing, the withdrawal stays `UNKNOWN` with its pending action and `needsManualReview = true`, and FinSim sends nothing:
+
+| Store that changed | Pending action | What FinSim leaves undone | Way out |
+|---|---|---|---|
+| Bank, debit missing | `NONE` | No `REJECTED` | The old store comes back |
+| ATM, dispense missing | `QUERY_DISPENSE` | No compensation: the cash may be gone | The old store comes back, or the physical outcome is counted and sent to `POST /api/v1/atm/withdrawals/{transactionId}/confirmations` |
+| Bank, compensation missing | `COMPENSATE_UNFULFILLED` | No compensation | The old store comes back |
+
+A dispense that the ATM reports counts in any store. The compensating `CREDIT` has no `reversalOf`, so a bank that no longer knows the debit would still pay it out. For an `UNKNOWN` withdrawal FinSim therefore asks the bank for `{id}-adj` before the first compensation too. A bank that does not declare `STATUS_QUERY` is not asked for it. Each time before `resolve` sends it the compensation, FinSim applies the rules for a `404` instead: with a saved store ID, the credit goes out if the bank's health endpoint still sends that ID, and without one, if the run of the withdrawal is still active, the bank has never sent an ID and its health endpoint answers without one now. An invalid ID is not the same as none, and FinSim sends nothing. An attempt after a lost reply uses the same `Idempotency-Key`, so a store that has the credit already does not pay it twice, and a credit that the bank rejected, or refused with `IDEMPOTENCY_CONFLICT`, is [never sent again](#4-compensating-credit-reversalof--null-vs-ms03). Otherwise the withdrawal stays `UNKNOWN` with `COMPENSATE_UNFULFILLED` and `needsManualReview = true`, and keeps the confirmed physical outcome.
+
+A health endpoint that fails or does not answer proves nothing about the store, so no credit is sent. The withdrawal stays `UNKNOWN` with `COMPENSATE_UNFULFILLED`, but FinSim does not ask for a manual review, as after any status query without an answer: the next `resolve` asks again, and decides by the rules above once the bank answers.
 
 ## Alternatives considered
 

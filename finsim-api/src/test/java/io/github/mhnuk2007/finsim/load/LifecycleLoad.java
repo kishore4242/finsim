@@ -87,7 +87,9 @@ public final class LifecycleLoad {
 
   static SimulationLifecycleService service(
       ApplicationContext app, List<BaselineBalanceProperty> accounts, int batch) {
-    var props = new SimulationProperties(true, Instant.EPOCH, Duration.ofSeconds(5), accounts);
+    var props =
+        new SimulationProperties(
+            true, Instant.EPOCH, Duration.ofSeconds(5), accounts, Integer.MAX_VALUE);
     return new SimulationLifecycleService(
         app.getBean(SimulationCoordinator.class),
         props,

@@ -1,8 +1,11 @@
 package io.github.mhnuk2007.finsim.transfer.internal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -19,6 +22,8 @@ import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -220,5 +225,60 @@ class TransferPersistenceHelperTest {
 
     verify(transferRepository, times(1)).save(dbEntity);
     assertThat(transfer.getVersion()).isEqualTo(1L);
+  }
+
+  @Test
+  @DisplayName("Issue #585: effects run after the save is written, and not if it fails")
+  void effectsNeedTheSave() {
+    Instant now = Instant.parse("2026-11-21T10:00:00Z");
+    Transfer transfer = processing(now);
+    Runnable effects = mock(Runnable.class);
+
+    persistenceHelper.persistTransfer(transfer, effects);
+
+    InOrder order = inOrder(transferRepository, effects);
+    order.verify(transferRepository).save(any(TransferEntity.class));
+    order.verify(transferRepository).flush();
+    order.verify(effects).run();
+
+    TransferEntity overtaken = spy(TransferEntity.from(transfer));
+    when(overtaken.getVersion()).thenReturn(transfer.getVersion() + 1);
+    when(transferRepository.findById(transfer.getId())).thenReturn(Optional.of(overtaken));
+
+    assertThatThrownBy(() -> persistenceHelper.persistTransfer(transfer, effects))
+        .isInstanceOf(ObjectOptimisticLockingFailureException.class);
+    verify(effects, times(1)).run();
+  }
+
+  @Test
+  @DisplayName("Issue #585: a renewal raises the version, and fails if the transfer was overtaken")
+  void renewalNeedsTheVersion() {
+    Instant now = Instant.parse("2026-11-21T10:00:00Z");
+    Transfer transfer = processing(now);
+    long version = transfer.getVersion();
+    when(transferRepository.renewOwnership(transfer.getId(), version, now)).thenReturn(1);
+
+    persistenceHelper.renewOwnership(transfer, now);
+
+    assertThat(transfer.getVersion()).isEqualTo(version + 1);
+    assertThatThrownBy(() -> persistenceHelper.renewOwnership(transfer, now))
+        .isInstanceOf(ObjectOptimisticLockingFailureException.class);
+    assertThat(transfer.getVersion()).isEqualTo(version + 1);
+  }
+
+  private static Transfer processing(Instant now) {
+    Transfer transfer =
+        Transfer.create(
+            "tx-585",
+            "net-1",
+            "idemp-585",
+            new AccountRef("bank-a", "acc-1"),
+            new AccountRef("bank-b", "acc-2"),
+            Money.of("100.00", "USD"),
+            "ref-1",
+            now);
+    transfer.accept("accepted", now);
+    transfer.startProcessing("debit_source", now);
+    return transfer;
   }
 }

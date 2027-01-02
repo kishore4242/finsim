@@ -4,6 +4,7 @@ import {
   demoEngine,
   getDemoAccounts,
   getDemoLedger,
+  getDemoSession,
   resetDemoEngine,
 } from "./demoEngine";
 
@@ -91,6 +92,15 @@ describe("card authorizations in the Demo engine (ADR 0004)", () => {
     capture(id, "40.00");
     expect(amounts(voidHold(id))).toEqual(["VOIDED", "40.00", "60.00", "0.00"]);
     expect(ledger()).toEqual({ ledger: "960.00", held: "0.00", available: "960.00" });
+  });
+
+  it("reads a hold in the current run only", () => {
+    const { authorizationId: id } = authorize();
+    expect(demoEngine.getAuthorization(id, getDemoSession()).authorizationId).toBe(id);
+    expect(() => demoEngine.getAuthorization(id, "run-other")).toThrow(/was not found/);
+    for (const invalid of ["", "  ", "r".repeat(65)]) {
+      expect(() => demoEngine.getAuthorization(id, invalid)).toThrow(/Invalid simulationRunId/);
+    }
   });
 
   it("expires at its instant, not before, and only once", () => {

@@ -14,6 +14,7 @@ import io.github.mhnuk2007.finsim.sim.FaultType;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -39,7 +40,7 @@ class FaultRetryTest {
             });
     when(repository.findInRegistrationOrder()).thenReturn(rows);
     when(repository.findActiveByTargetInstitutionIgnoreCase("bank-a")).thenReturn(rows);
-    when(repository.decrementRemainingCountIfPositive(anyString(), any()))
+    when(repository.decrementRemainingCountIfPositive(anyString(), any(), any()))
         .thenAnswer(
             call -> {
               String id = call.getArgument(0);
@@ -52,6 +53,7 @@ class FaultRetryTest {
                     .isEqualTo("B");
               }
               var row = rows.stream().filter(r -> r.getId().equals(id)).findFirst().orElseThrow();
+              assertThat(call.<UUID>getArgument(1)).isEqualTo(row.getInstanceId());
               if (row.getRemainingCount() == 0) return 0;
               row.setRemainingCount(row.getRemainingCount() - 1);
               return 1;

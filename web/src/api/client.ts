@@ -12,10 +12,12 @@ import {
   networkShape,
   type ResponseShape,
   simulationStatusShape,
+  snapshotShape,
   traceShape,
   transferOf,
   transferPageShape,
   transferShape,
+  transitionShape,
 } from "./responseShapes";
 import type {
   AdvanceClockRequest,
@@ -33,7 +35,9 @@ import type {
   Network,
   NetworkDirectory,
   RegisterInstitutionRequest,
+  SimulationSnapshot,
   SimulationStatus,
+  SimulationTransition,
   TraceResponse,
   TransferResponse,
   TransferPage,
@@ -45,6 +49,8 @@ export const API_BASE_STORAGE_KEY = "finsim.apiBaseUrl";
 export const OPERATOR_TOKEN_STORAGE_KEY = "finsim.operatorToken";
 /** A health or status check without an answer fails after this time; the state shown would be the last one until then. */
 const CHECK_TIMEOUT_MS = 10_000;
+/** A guard of their own protects these, so their success says nothing about the operator guard. */
+const SIMULATION_CONTROL_PATH = /^\/api\/v1\/(clock|simulations)\//;
 
 export interface CreateTransferResult {
   transfer: TransferResponse;
@@ -271,7 +277,7 @@ export function createFinSimApi(
       );
     }
 
-    if (isWrite && path !== "/api/v1/clock/advance") {
+    if (isWrite && !SIMULATION_CONTROL_PATH.test(path)) {
       emitApiAuthEvent({
         type: "mutation_succeeded",
         path,
@@ -532,11 +538,14 @@ export function createFinSimApi(
           });
     },
 
-    getAuthorization(authorizationId: string): Promise<AuthorizationResponse> {
+    /** Without a run: the active one first, then the newest that has the authorization. */
+    getAuthorization(authorizationId: string, simulationRunId?: string): Promise<AuthorizationResponse> {
+      const query =
+        simulationRunId === undefined ? "" : `?${new URLSearchParams({ simulationRunId })}`;
       return isDemo
-        ? wrapDemo(() => demoEngine.getAuthorization(authorizationId))
+        ? wrapDemo(() => demoEngine.getAuthorization(authorizationId, simulationRunId))
         : requestJson<AuthorizationResponse>(
-            `/api/v1/authorizations/${encodeURIComponent(authorizationId)}`,
+            `/api/v1/authorizations/${encodeURIComponent(authorizationId)}${query}`,
             authorizationShape,
           );
     },
@@ -585,6 +594,50 @@ export function createFinSimApi(
             method: "POST",
             body: JSON.stringify(req),
           });
+    },
+
+    /** All that this server process can restore, then the newest of earlier ones. */
+    listSnapshots(): Promise<SimulationSnapshot[]> {
+      return isDemo
+        ? wrapDemo(() => demoEngine.listSnapshots())
+        : requestJson<SimulationSnapshot[]>("/api/v1/simulations/snapshots", listOf(snapshotShape));
+    },
+
+    captureSnapshot(name: string): Promise<SimulationSnapshot> {
+      return isDemo
+        ? wrapDemoChange(() => demoEngine.captureSnapshot(name))
+        : requestJson<SimulationSnapshot>("/api/v1/simulations/snapshots", snapshotShape, {
+            method: "POST",
+            body: JSON.stringify({ name }),
+          });
+    },
+
+    restoreSnapshot(snapshotId: string): Promise<SimulationTransition> {
+      return isDemo
+        ? wrapDemoChange(() => demoEngine.restoreSnapshot(snapshotId))
+        : requestJson<SimulationTransition>(
+            `/api/v1/simulations/snapshots/${encodeURIComponent(snapshotId)}/restore`,
+            transitionShape,
+            { method: "POST" },
+          );
+    },
+
+    /** Ends a snapshot for every client. A repeated request succeeds too. */
+    retireSnapshot(snapshotId: string): Promise<void> {
+      return isDemo
+        ? wrapDemoChange(() => demoEngine.retireSnapshot(snapshotId))
+        : requestJson<void>(
+            `/api/v1/simulations/snapshots/${encodeURIComponent(snapshotId)}`,
+            null,
+            { method: "DELETE" },
+          );
+    },
+
+    /** Live only. A Demo reset is not queued like a change, see `handleResetDemo` in the shell. */
+    resetSimulation(): Promise<SimulationTransition> {
+      return requestJson<SimulationTransition>("/api/v1/simulations/reset", transitionShape, {
+        method: "POST",
+      });
     },
   };
 }

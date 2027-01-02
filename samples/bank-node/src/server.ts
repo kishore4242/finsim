@@ -10,6 +10,7 @@ const endpointNotFound: ErrorBody = { code: "NOT_FOUND", message: "Endpoint not 
 
 export function buildApp(bank = new Bank()): FastifyInstance {
   const app = Fastify({ logger: true });
+  app.addHook("onRequest", async (_request, reply) => { reply.header("FinSim-Store-Id", bank.storeId); });
   app.setNotFoundHandler((request, reply) => {
     const path = request.url.split("?", 1)[0] ?? request.url;
     const allowedMethod = path === "/finsim/v1/institution/health" || path === "/finsim/v1/institution/capabilities"

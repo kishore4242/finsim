@@ -24,11 +24,14 @@ export interface CardHold {
 export interface CardSession {
   holds: CardHold[];
   shownId: string | null;
-  /** The last request that failed. The same request again gets its key, so that it counts once. */
-  failed: { request: string; key: string } | null;
+  /**
+   * The requests that failed, each until its own answer comes. The same request again gets its key, so that it
+   * counts once. A hold does not tell which request changed it, so what it shows settles none of them.
+   */
+  failed: { request: string; key: string }[];
 }
 
-export const NO_CARDS: CardSession = { holds: [], shownId: null, failed: null };
+export const NO_CARDS: CardSession = { holds: [], shownId: null, failed: [] };
 
 export const isOpen = (state: AuthorizationState) =>
   state === "AUTHORIZED" || state === "PARTIALLY_CAPTURED";

@@ -41,6 +41,11 @@ describe("virtualClockUtils", () => {
       request: { advanceBy: "PT24H" },
     });
     expect(buildValidatedAdvanceRequest("advanceBy", "PT0S").error).toContain("positive");
+    // Weeks go out as days, which the API can read.
+    expect(buildValidatedAdvanceRequest("advanceBy", " P2W ")).toEqual({ request: { advanceBy: "P14D" } });
+    for (const weeks of ["P0W", "PW", "P1.5W", "P1W2D", "P99999999999999999999999W"]) {
+      expect(buildValidatedAdvanceRequest("advanceBy", weeks).error).toContain("positive");
+    }
 
     expect(
       buildValidatedAdvanceRequest(

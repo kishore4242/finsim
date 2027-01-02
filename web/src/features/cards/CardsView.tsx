@@ -45,6 +45,12 @@ type Change =
   | { kind: "CAPTURE"; id: string; body: CaptureAuthorizationRequest; amount: string }
   | { kind: "VOIDED"; id: string };
 
+/** What the server takes for the same request: 25 is 25.00, and the amount beside the body is for the timeline only. */
+const requestOf = (change: Change) =>
+  JSON.stringify({ ...change, amount: undefined }, (name, value) =>
+    name === "amount" && value?.includes(".") ? value.replace(/\.?0+$/, "") : value,
+  );
+
 const panelClass =
   "rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900";
 const inputClass =
@@ -167,7 +173,7 @@ export function CardsView({
       );
       return { answer, virtualAt };
     },
-    onSuccess: ({ answer, virtualAt }, { change }, context) => {
+    onSuccess: ({ answer, virtualAt }, { change, key }, context) => {
       if (!context?.isCurrentScope()) return;
       const { authorizationId: id } = answer;
       const step: CardStep = {
@@ -183,21 +189,34 @@ export function CardsView({
         transferId: answer.captureTransferId,
         outcome: answer.captureTransferState,
       };
-      context.onSessionChange(({ holds }) => ({
+      // The answer to an earlier capture, sent again with its key, whose step the hold has shown already.
+      const isSeen = (known: CardStep) =>
+        step.transferId !== undefined && known.transferId === step.transferId;
+      const isRepeat = session.holds.some((known) => known.id === id && known.steps.some(isSeen));
+      context.onSessionChange(({ holds, failed }) => ({
         holds: holds.some((known) => known.id === id)
-          ? holds.map((known) =>
-              known.id === id ? { ...known, steps: [...known.steps, step] } : known,
-            )
+          ? holds.map((known) => {
+              if (known.id !== id) return known;
+              const steps = isRepeat
+                ? known.steps.map((each) => (isSeen(each) ? { ...each, amount: step.amount } : each))
+                : [...known.steps, step];
+              return { ...known, steps };
+            })
           : [...holds, { id, steps: [step] }],
         shownId: id,
-        failed: null,
+        failed: failed.filter((each) => each.key !== key),
       }));
-      queryClient.setQueryData(holdKey(id), answer);
+      // A repeated answer tells the hold as it was then.
+      if (!isRepeat) queryClient.setQueryData(holdKey(id), answer);
       setErrorState(null);
       queryClient.invalidateQueries({ queryKey: ["card"] });
       queryClient.invalidateQueries({ queryKey: ["clock", mode, apiBaseUrl] });
       queryClient.invalidateQueries({ queryKey: ["transfers"] });
       queryClient.invalidateQueries({ queryKey: ["faults", mode, apiBaseUrl] });
+      if (isRepeat) {
+        showToast(`${id}: this capture had been made already, so nothing was captured now`, "info");
+        return;
+      }
       const isDone = step.outcome === undefined || step.outcome === "COMPLETED";
       showToast(
         `${id}: ${describeStep(step, answer.currency)}`,
@@ -208,16 +227,18 @@ export function CardsView({
       if (!context?.isCurrentScope()) return;
       context.onSessionChange((current) => ({
         ...current,
-        failed: { request: JSON.stringify(change), key },
+        failed: [
+          ...current.failed.filter((each) => each.key !== key),
+          { request: requestOf(change), key },
+        ],
       }));
       queryClient.invalidateQueries({ queryKey: ["card"] });
       fail(error, "The hold was not changed");
     },
   });
   const send = (change: Change) => {
-    const { failed } = session;
-    const isRepeat = failed?.request === JSON.stringify(change);
-    changeMutation.mutate({ change, key: isRepeat ? failed.key : generateIdempotencyKey("card") });
+    const failed = session.failed.find(({ request }) => request === requestOf(change));
+    changeMutation.mutate({ change, key: failed?.key ?? generateIdempotencyKey("card") });
   };
 
   const clockMutation = useMutation({

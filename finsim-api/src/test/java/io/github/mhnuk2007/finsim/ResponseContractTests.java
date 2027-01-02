@@ -166,6 +166,27 @@ class ResponseContractTests {
   }
 
   @Test
+  @DisplayName("Issue #563: the refusal of a request for an ended run matches the contract")
+  void refusalForAnEndedRunMatchesTheContract() throws Exception {
+    String run = lifecycleService.status().activeRunId();
+    lifecycleService.resetToBaseline();
+    HttpResponse<String> response =
+        http.send(
+            HttpRequest.newBuilder(URI.create("http://localhost:" + port + TRANSFERS))
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", "contract-ended")
+                .header("FinSim-Simulation-Run", run)
+                .POST(BodyPublishers.ofString(TRANSFER.formatted("10")))
+                .build(),
+            BodyHandlers.ofString());
+    JsonNode refused = check("createTransfer", 409, response);
+
+    JsonNode documented = CONTRACT.at("/components/schemas/Error/properties");
+    assertThat(refused.propertyNames()).allMatch(documented::has);
+    assertThat(refused.get("runEndedBy").asString()).isEqualTo("RESET");
+  }
+
+  @Test
   @DisplayName("Issue #361: reset, restore and clock responses match the contract, failed or not")
   void simulationResponsesMatchTheContract() throws Exception {
     String advance = "/api/v1/clock/advance";
@@ -182,6 +203,8 @@ class ResponseContractTests {
     String restore = snapshots + snapshot.get("snapshotId").asString() + "/restore";
     check("restoreSimulationSnapshot", 200, post(restore, null, ""));
     check("restoreSimulationSnapshot", 404, post(snapshots + "missing/restore", null, ""));
+    assertThat(check("listSimulationSnapshots", 200, get("/api/v1/simulations/snapshots")))
+        .isNotEmpty();
 
     String run = lifecycleService.status().activeRunId();
     doThrow(new IllegalStateException("before the commit"))
@@ -201,6 +224,12 @@ class ResponseContractTests {
     JsonNode reset = check("resetSimulation", 200, post("/api/v1/simulations/reset", null, ""));
     assertThat(reset.get("snapshotId").isNull()).isTrue();
     check("getSimulationStatus", 200, get("/api/v1/simulations/status"));
+
+    lifecycleService.retireSnapshot(snapshot.get("snapshotId").asString());
+    JsonNode retired = check("restoreSimulationSnapshot", 410, post(restore, null, ""));
+    assertThat(retired.get("code").asString()).isEqualTo("SNAPSHOT_RETIRED");
+    JsonNode idle = check("getSimulationStatus", 200, get("/api/v1/simulations/status"));
+    assertThat(idle.at("/snapshots/oldestCreatedAt").isNull()).isTrue();
   }
 
   @Test

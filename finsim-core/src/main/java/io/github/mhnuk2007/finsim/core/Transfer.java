@@ -33,6 +33,8 @@ public class Transfer {
   private final Instant createdAt;
   private boolean settlesAuthorizationHold;
   private volatile String simulationRunId;
+  private String sourceStoreId;
+  private String destinationStoreId;
 
   private TransferState state;
   private String currentStage;
@@ -263,6 +265,7 @@ public class Transfer {
     transitionTo(TransferState.COMPLETED);
     this.currentStage = stage;
     this.pendingAction = PendingAction.NONE;
+    this.needsManualReview = false;
     this.updatedAt = at;
     this.stageHistory.add(entry);
   }
@@ -298,6 +301,7 @@ public class Transfer {
     this.reasonCode = reasonCode;
     this.emittedBy = emittedBy;
     this.pendingAction = PendingAction.NONE;
+    this.needsManualReview = false;
     this.updatedAt = at;
     this.stageHistory.add(entry);
   }
@@ -466,6 +470,21 @@ public class Transfer {
 
   public void useAuthorizationHoldSettlement() {
     this.settlesAuthorizationHold = true;
+  }
+
+  /** Returns the store ID heard from the source before the debit, or {@code null} for none. */
+  public String getSourceStoreId() {
+    return sourceStoreId;
+  }
+
+  /** Returns the store ID heard from the destination before the debit, or {@code null} for none. */
+  public String getDestinationStoreId() {
+    return destinationStoreId;
+  }
+
+  public void recordStoreIds(String sourceStoreId, String destinationStoreId) {
+    this.sourceStoreId = sourceStoreId;
+    this.destinationStoreId = destinationStoreId;
   }
 
   public Instant getCreatedAt() {

@@ -344,7 +344,7 @@ export function TraceWaterfall({
             {mode === "demo" && (
               <span
                 className="text-[11px] text-slate-600 dark:text-slate-400"
-                title="This payment and its link end with a reload or a Reset, and no other tab has them."
+                title="This payment and its link end with a reload, a Reset or a restored snapshot, and no other tab has them."
               >
                 This session only
               </span>

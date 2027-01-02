@@ -66,4 +66,26 @@ describe("participant HTTP contract", () => {
     expect((await app.inject({ method: "POST", url: "/finsim/v1/payments", headers: { "Idempotency-Key": "http-002", "content-type": "application/json" }, payload: "{not-json" })).json()).toMatchObject({ code: "INVALID_REQUEST" });
     expect((await app.inject({ method: "POST", url: "/finsim/v1/payments", headers: { "Idempotency-Key": "http-003" }, payload: { ...body(), extra: true } })).json()).toMatchObject({ code: "INVALID_REQUEST" });
   });
+
+  it("names the store in every reply, and another one after a restart", async () => {
+    const app = buildApp(); apps.push(app);
+    const health = { method: "GET", url: "/finsim/v1/institution/health" } as const;
+    const storeId = (await app.inject(health)).headers["finsim-store-id"];
+    expect(storeId).toMatch(/^[!-+\--~]{1,64}$/);
+    const json = { "Idempotency-Key": "store-001", "content-type": "application/json" };
+    for (const request of [
+      { method: "GET", url: "/finsim/v1/institution/capabilities" },
+      { method: "POST", url: "/finsim/v1/payments", headers: json, payload: body() },
+      { method: "POST", url: "/finsim/v1/payments", headers: json, payload: "{not-json" },
+      { method: "POST", url: "/finsim/v1/payments", headers: { "content-type": "text/plain" }, payload: "{}" },
+      { method: "GET", url: "/finsim/v1/payments/missing?leg=DEBIT" },
+      { method: "GET", url: "/invalid-endpoint" },
+      { method: "PUT", url: "/finsim/v1/payments", headers: json, payload: "{}" },
+    ] as const) {
+      const response = await app.inject(request);
+      expect(response.headers["finsim-store-id"], `${request.method} ${request.url}: ${response.statusCode}`).toBe(storeId);
+    }
+    const restarted = buildApp(); apps.push(restarted);
+    expect((await restarted.inject(health)).headers["finsim-store-id"]).not.toBe(storeId);
+  });
 });

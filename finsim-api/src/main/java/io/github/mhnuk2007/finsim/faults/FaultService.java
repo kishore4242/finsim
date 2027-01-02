@@ -260,8 +260,8 @@ public class FaultService {
     return FaultDecision.none();
   }
 
-  /** One count taken from a rule. A restored rule keeps its ID but not its creation time. */
-  private record CountUse(String faultId, Instant ruleCreatedAt) {}
+  /** One count taken from a rule. A restored rule keeps its ID but is another instance. */
+  private record CountUse(String faultId, UUID ruleInstanceId) {}
 
   private record Evaluation(FaultDecision decision, CountUse use) {}
 
@@ -312,7 +312,7 @@ public class FaultService {
           status -> {
             if (!status.isRollbackOnly()) {
               repository.incrementRemainingCount(
-                  use.faultId(), use.ruleCreatedAt(), Instant.now(clock));
+                  use.faultId(), use.ruleInstanceId(), Instant.now(clock));
             }
           });
     } catch (RuntimeException ex) {
@@ -338,17 +338,18 @@ public class FaultService {
     if (result.decision().triggered() && result.updatedRule().isPresent()) {
       FaultRule updated = result.updatedRule().get();
       if (updated.remainingCount() != null) {
-        int updatedRows =
-            repository.decrementRemainingCountIfPositive(updated.faultId(), Instant.now(clock));
-        if (updatedRows == 0) {
-          return Optional.empty();
-        }
         use =
             entities.stream()
                 .filter(rule -> rule.getId().equals(updated.faultId()))
                 .findFirst()
-                .map(rule -> new CountUse(rule.getId(), rule.getCreatedAt()))
+                .map(rule -> new CountUse(rule.getId(), rule.getInstanceId()))
                 .orElseThrow();
+        int updatedRows =
+            repository.decrementRemainingCountIfPositive(
+                use.faultId(), use.ruleInstanceId(), Instant.now(clock));
+        if (updatedRows == 0) {
+          return Optional.empty();
+        }
       }
     }
 

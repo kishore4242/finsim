@@ -413,3 +413,36 @@ func TestConcurrentDebitsCannotOverdraw(t *testing.T) {
 		t.Errorf("succeeded = %d, balance = %d; want 10 and 0", ok, balance(t, b, "ACC-2"))
 	}
 }
+
+func TestEveryReplyNamesTheStore(t *testing.T) {
+	h := NewHandler(NewBank())
+	storeID := func(h http.Handler, method, path, key, body string) string {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		ids := rec.Header().Values("FinSim-Store-Id")
+		if len(ids) != 1 || ids[0] == "" {
+			t.Fatalf("%s %s: store IDs = %q, want one", method, path, ids)
+		}
+		return ids[0]
+	}
+	want := storeID(h, "GET", "/finsim/v1/institution/health", "", "")
+	for _, r := range []struct{ method, path, key, body string }{
+		{"GET", "/finsim/v1/institution/capabilities", "", ""},
+		{"POST", "/finsim/v1/payments", "key-store-1", legBody("tx-store", "DEBIT", "ACC-1", "1.00")},
+		{"POST", "/finsim/v1/payments", "key-store-2", "{ not json"},
+		{"GET", "/finsim/v1/payments/tx-missing?leg=DEBIT", "", ""},
+		{"GET", "/nope", "", ""},
+		{"PUT", "/finsim/v1/payments", "", "{}"},
+	} {
+		if got := storeID(h, r.method, r.path, r.key, r.body); got != want {
+			t.Errorf("%s %s: store ID = %q, want %q", r.method, r.path, got, want)
+		}
+	}
+	if other := storeID(NewHandler(NewBank()), "GET", "/finsim/v1/institution/health", "", ""); other == want {
+		t.Errorf("a new bank has the store ID of the old one: %q", other)
+	}
+}

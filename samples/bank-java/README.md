@@ -44,6 +44,7 @@ curl http://localhost:9001/sample/accounts                        # demo helper:
 | Request & bounds validation | Enforces non-blank `reference` (max 140 chars) and decimal `money.amount` (`^\d+(\.\d{1,8})?$`), plus structured JSON `404 NOT_FOUND` and `405 INVALID_REQUEST` error responses ([#184](https://github.com/mhnuk2007/finsim/pull/184)). |
 | Business rejection | `422` with a reason code, remembered so the leg can be queried as `REJECTED`. |
 | Status query | `GET /finsim/v1/payments/{transactionId}?leg=...` returns the leg, or `404` if the bank never received it. FinSim uses this to resolve `UNKNOWN` transfers (ADR 0001). |
+| Store ID | Every reply has the header `FinSim-Store-Id`. The ledger lives in memory, so each start makes a new ID, and FinSim does not take a `404` from it for a payment that was never received. |
 | Reversal | A normal `CREDIT` with its own `transactionId` and `reversalOf` set. It must match a completed debit, and a debit can be reversed only once. |
 | Participants report only what they know | Statuses are `COMPLETED` or `REJECTED`; the bank never reports `UNKNOWN`. |
 | Synthetic only | Requests without `"provenance": "SYNTHETIC"` are rejected. |

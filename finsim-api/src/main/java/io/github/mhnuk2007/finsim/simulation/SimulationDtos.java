@@ -28,7 +28,11 @@ public final class SimulationDtos {
       String bootId,
       Instant virtualTimestamp,
       Instant createdAt,
-      String checksumSha256) {}
+      String checksumSha256,
+      boolean restorable) {}
+
+  /** The snapshots whose clock images this boot holds. Without one, the oldest time is null. */
+  public record SnapshotRetention(int retained, int limit, Instant oldestCreatedAt) {}
 
   public record SimulationTransitionResponse(
       String simulationRunId,
@@ -44,5 +48,6 @@ public final class SimulationDtos {
       Instant virtualNow,
       int inFlightOperations,
       boolean draining,
-      boolean controlEnabled) {}
+      boolean controlEnabled,
+      SnapshotRetention snapshots) {}
 }

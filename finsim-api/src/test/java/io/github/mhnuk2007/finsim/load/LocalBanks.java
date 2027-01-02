@@ -7,6 +7,7 @@ import java.math.BigDecimal;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /** A bank accepts one financial effect per delivery key. Status reads see only applied legs. */
 final class LocalBanks extends ParticipantClient {
@@ -26,6 +27,11 @@ final class LocalBanks extends ParticipantClient {
     if (previous != null && !previous.equals(leg))
       throw new AssertionError("Conflicting leg " + key);
     return PaymentCallOutcome.completed(key);
+  }
+
+  @Override
+  public String storeId(String url, Supplier<String> lastSaved) {
+    return null;
   }
 
   @Override

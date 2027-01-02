@@ -9,6 +9,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Value;
@@ -62,6 +63,21 @@ class ContractHttpTest {
     assertThat((String) JsonPath.read(response.body(), "$.status")).isEqualTo("UP");
     assertThat((String) JsonPath.read(response.body(), "$.contractVersions[0]"))
         .isEqualTo("finsim/v1");
+  }
+
+  @Test
+  void everyReplyNamesTheStore() throws Exception {
+    String storeId =
+        get("/finsim/v1/institution/health").headers().firstValue("FinSim-Store-Id").orElseThrow();
+
+    assertThat(storeId).matches("[\\x21-\\x7E]{1,64}");
+    for (HttpResponse<String> response :
+        List.of(
+            post(unique("key"), leg(unique("tx"), "DEBIT", "ACC-1", "1.00")),
+            post(unique("key"), "{ not json"),
+            get("/finsim/v1/payments/" + unique("tx") + "?leg=DEBIT"))) {
+      assertThat(response.headers().firstValue("FinSim-Store-Id")).contains(storeId);
+    }
   }
 
   @Test
